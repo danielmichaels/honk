@@ -1,0 +1,164 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// The MCP server lets an agent, such as Claude Code, ask honk about your PRs.
+// It runs on stdio with `honk -mcp`. Each call polls GitHub, so the answer is
+// live, and the menubar app does not have to run.
+
+// PRItem is one PR in the answer of the list_prs tool.
+type PRItem struct {
+	Action    string    `json:"action,omitempty" jsonschema:"what honk says you must do, such as review or fix tests; empty when nothing waits on you"`
+	Icon      string    `json:"icon,omitempty"`
+	Repo      string    `json:"repo"`
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	URL       string    `json:"url"`
+	Reason    string    `json:"reason"`
+	Sound     string    `json:"sound,omitempty" jsonschema:"honk or chirp: the sound the menubar app makes for a new action"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// PRList is the answer of the list_prs tool.
+type PRList struct {
+	Me           string   `json:"me"`
+	WaitingOnYou []PRItem `json:"waiting_on_you" jsonschema:"PRs where someone else waits on you; the menu's Waiting on you section"`
+	YourPRs      []PRItem `json:"your_prs" jsonschema:"your own PRs that wait on you; the menu's Your PRs section"`
+	YourOtherPRs []PRItem `json:"your_other_prs" jsonschema:"your other open PRs, which wait on someone or something else"`
+}
+
+// ListPRsInput is the input of the list_prs tool.
+type ListPRsInput struct {
+	IncludeIdle bool `json:"include_idle,omitempty" jsonschema:"also list your PRs with no update for longer than the Skip PRs idle for setting; honk's menu hides them"`
+}
+
+func runMCP(ctx context.Context) error {
+	s := mcp.NewServer(&mcp.Implementation{Name: "honk", Title: "honk", Version: "0.1.0"}, &mcp.ServerOptions{
+		Instructions: "honk knows which open GitHub pull requests wait on the user. " +
+			"Call list_prs to see them. It shows the same PRs as honk's menubar menu, plus the user's other open PRs.",
+	})
+	mcp.AddTool(s, &mcp.Tool{
+		Name:  "list_prs",
+		Title: "List my PRs",
+		Description: "Poll GitHub now and list the user's open pull requests. " +
+			"waiting_on_you holds PRs that others want the user to review or answer. " +
+			"your_prs holds the user's own PRs that need the user: fix a conflict, fix tests, respond to a review, or merge. " +
+			"your_other_prs holds the user's own open PRs that wait on reviewers or CI, and drafts. " +
+			"Like the menu, the list skips idle PRs, unless include_idle is true.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(true)},
+	}, listPRs)
+	return s.Run(ctx, &mcp.StdioTransport{})
+}
+
+func listPRs(ctx context.Context, _ *mcp.CallToolRequest, in ListPRsInput) (*mcp.CallToolResult, PRList, error) {
+	// Load the settings on each call, so a change in the menu works at once.
+	settings, _ := LoadSettings()
+	token, _, err := FindToken(ctx)
+	if err != nil {
+		return nil, PRList{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	snap, err := NewClient(token).Fetch(ctx, settings.ExcludeOrgs)
+	if err != nil {
+		return nil, PRList{}, err
+	}
+	out := buildPRList(snap, time.Now(), settings.Options(), in.IncludeIdle)
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out.Text()}}}, out, nil
+}
+
+func buildPRList(snap *Snapshot, now time.Time, opt Options, includeIdle bool) PRList {
+	out := PRList{Me: snap.Me, WaitingOnYou: []PRItem{}, YourPRs: []PRItem{}, YourOtherPRs: []PRItem{}}
+	acted := map[string]bool{}
+	for _, a := range Decide(snap, now, opt) {
+		acted[a.URL] = true
+		it := PRItem{Action: string(a.Kind), Icon: kindIcon[a.Kind], Repo: a.Repo, Number: a.Number,
+			Title: a.Title, URL: a.URL, Reason: a.Reason, Sound: "chirp", UpdatedAt: a.UpdatedAt}
+		if a.Honks(opt) {
+			it.Sound = "honk"
+		}
+		if a.Incoming {
+			out.WaitingOnYou = append(out.WaitingOnYou, it)
+		} else {
+			out.YourPRs = append(out.YourPRs, it)
+		}
+	}
+	for _, p := range snap.Mine {
+		if acted[p.URL] || (!includeIdle && opt.StaleAfter > 0 && now.Sub(p.UpdatedAt) > opt.StaleAfter) {
+			continue
+		}
+		out.YourOtherPRs = append(out.YourOtherPRs, PRItem{Repo: p.Repo, Number: p.Number, Title: p.Title,
+			URL: p.URL, Reason: waitReason(p, now, opt), UpdatedAt: p.UpdatedAt})
+	}
+	return out
+}
+
+// waitReason says why one of your PRs does not wait on you.
+func waitReason(p PR, now time.Time, opt Options) string {
+	var parts []string
+	if p.IsDraft {
+		parts = append(parts, "draft")
+	}
+	if opt.StaleAfter > 0 && now.Sub(p.UpdatedAt) > opt.StaleAfter {
+		parts = append(parts, fmt.Sprintf("idle for %d days, so honk skips it", int(now.Sub(p.UpdatedAt).Hours()/24)))
+	}
+	switch p.CI {
+	case "PENDING", "EXPECTED":
+		parts = append(parts, "CI is running")
+	case "SUCCESS":
+		parts = append(parts, "CI is green")
+	}
+	var who []string
+	for _, u := range p.RequestedUsers {
+		who = append(who, "@"+u)
+	}
+	for _, t := range p.RequestedTeams {
+		who = append(who, "@"+t)
+	}
+	switch {
+	case p.IsDraft:
+		// A draft is not ready for review, so the review state does not matter.
+	case len(who) > 0:
+		parts = append(parts, "waits on review from "+strings.Join(who, ", "))
+	case p.ReviewDecision == "REVIEW_REQUIRED":
+		parts = append(parts, "needs a review, and no reviewer is requested")
+	case p.ReviewDecision == "APPROVED":
+		parts = append(parts, "approved")
+	}
+	if len(parts) == 0 {
+		return "nothing waits on you"
+	}
+	return strings.Join(parts, "; ")
+}
+
+// Text is the same list as plain text, close to the lines in honk's menu.
+func (l PRList) Text() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "@%s\n", l.Me)
+	section := func(name string, items []PRItem) {
+		fmt.Fprintf(&b, "\n%s (%d)\n", name, len(items))
+		if len(items) == 0 {
+			b.WriteString("  none\n")
+		}
+		for _, it := range items {
+			head := it.Reason
+			if it.Action != "" {
+				head = it.Icon + " " + it.Action + " · " + it.Reason
+			}
+			fmt.Fprintf(&b, "  %s#%d  %s\n    %s\n    %s\n", it.Repo, it.Number, it.Title, head, it.URL)
+		}
+	}
+	section("Waiting on you", l.WaitingOnYou)
+	section("Your PRs", l.YourPRs)
+	section("Your other open PRs", l.YourOtherPRs)
+	return b.String()
+}
+
+func ptr[T any](v T) *T { return &v }

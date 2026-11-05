@@ -17,6 +17,7 @@ func main() {
 	// All settings are in the Settings menu. These flags only help to test.
 	check := flag.Bool("check", false, "print what waits on you, then exit (no menubar)")
 	testSound := flag.Bool("test-sound", false, "play the honk and the chirp, then exit")
+	mcpMode := flag.Bool("mcp", false, "run an MCP server on stdio, for Claude Code and other agents")
 	flag.Parse()
 
 	setupLog()
@@ -36,6 +37,10 @@ func main() {
 		time.Sleep(900 * time.Millisecond)
 		s.Chirp()
 		time.Sleep(400 * time.Millisecond)
+	case *mcpMode:
+		if err := runMCP(context.Background()); err != nil {
+			fatal(err)
+		}
 	case *check:
 		if err := runCheck(settings); err != nil {
 			fatal(err)
