@@ -23,7 +23,22 @@ type PRItem struct {
 	URL       string    `json:"url"`
 	Reason    string    `json:"reason"`
 	Sound     string    `json:"sound,omitempty" jsonschema:"honk or chirp: the sound the menubar app makes for a new action"`
+	Stack     *PRStack  `json:"stack,omitempty" jsonschema:"the place of the PR in a stack of PRs; absent when the PR is not in a stack"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// PRStack is the place of a PR in a stack, such as one from `gh stack`.
+type PRStack struct {
+	Number   int `json:"number" jsonschema:"the stack number, unique in the repo"`
+	Position int `json:"position" jsonschema:"1 is the PR closest to the base branch; merge the lower PRs first"`
+	Size     int `json:"size"`
+}
+
+func prStack(s Stack) *PRStack {
+	if s.Number == 0 {
+		return nil
+	}
+	return &PRStack{Number: s.Number, Position: s.Position, Size: s.Size}
 }
 
 // PRList is the answer of the list_prs tool.
@@ -51,6 +66,7 @@ func runMCP(ctx context.Context) error {
 			"waiting_on_you holds PRs that others want the user to review or answer. " +
 			"your_prs holds the user's own PRs that need the user: fix a conflict, fix tests, respond to a review, or merge. " +
 			"your_other_prs holds the user's own open PRs that wait on reviewers or CI, and drafts. " +
+			"PRs of one stack are next to each other, bottom of the stack first. " +
 			"Like the menu, the list skips idle PRs, unless include_idle is true.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(true)},
 	}, listPRs)
@@ -80,7 +96,7 @@ func buildPRList(snap *Snapshot, now time.Time, opt Options, includeIdle bool) P
 	for _, a := range Decide(snap, now, opt) {
 		acted[a.URL] = true
 		it := PRItem{Action: string(a.Kind), Icon: kindIcon[a.Kind], Repo: a.Repo, Number: a.Number,
-			Title: a.Title, URL: a.URL, Reason: a.Reason, Sound: "chirp", UpdatedAt: a.UpdatedAt}
+			Title: a.Title, URL: a.URL, Reason: a.Reason, Sound: "chirp", Stack: prStack(a.Stack), UpdatedAt: a.UpdatedAt}
 		if a.Honks(opt) {
 			it.Sound = "honk"
 		}
@@ -95,8 +111,14 @@ func buildPRList(snap *Snapshot, now time.Time, opt Options, includeIdle bool) P
 			continue
 		}
 		out.YourOtherPRs = append(out.YourOtherPRs, PRItem{Repo: p.Repo, Number: p.Number, Title: p.Title,
-			URL: p.URL, Reason: waitReason(p, now, opt), UpdatedAt: p.UpdatedAt})
+			URL: p.URL, Reason: waitReason(p, now, opt), Stack: prStack(p.Stack), UpdatedAt: p.UpdatedAt})
 	}
+	groupStacks(out.YourOtherPRs, func(it PRItem) (string, int) {
+		if it.Stack == nil {
+			return "", 0
+		}
+		return fmt.Sprintf("%s#%d", it.Repo, it.Stack.Number), it.Stack.Position
+	})
 	return out
 }
 
@@ -151,6 +173,9 @@ func (l PRList) Text() string {
 			head := it.Reason
 			if it.Action != "" {
 				head = it.Icon + " " + it.Action + " · " + it.Reason
+			}
+			if st := it.Stack; st != nil {
+				head += fmt.Sprintf(" · stack #%d, %d of %d", st.Number, st.Position, st.Size)
 			}
 			fmt.Fprintf(&b, "  %s#%d  %s\n    %s\n    %s\n", it.Repo, it.Number, it.Title, head, it.URL)
 		}

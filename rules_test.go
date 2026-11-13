@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -111,5 +112,42 @@ func TestHonks(t *testing.T) {
 	}
 	if (Action{Kind: KindMerge}).Honks(Options{}) {
 		t.Error("your own PR must chirp, not honk")
+	}
+}
+
+func TestStacksGroupInOrder(t *testing.T) {
+	at := func(h int) time.Time { return now.Add(-time.Duration(h) * time.Hour) }
+	s := &Snapshot{
+		Me: "joe",
+		Mine: []PR{
+			pr("top", func(p *PR) {
+				p.Mergeable = "CONFLICTING"
+				p.UpdatedAt = at(1)
+				p.Stack = Stack{Number: 9, Position: 4, Size: 5}
+			}),
+			pr("alone", func(p *PR) { p.CI = "FAILURE"; p.UpdatedAt = at(2) }),
+			pr("bottom", func(p *PR) {
+				p.ReviewDecision = "APPROVED"
+				p.UpdatedAt = at(3)
+				p.Stack = Stack{Number: 9, Position: 3, Size: 5}
+			}),
+			pr("other-repo", func(p *PR) {
+				p.Repo = "o/other"
+				p.CI = "FAILURE"
+				p.UpdatedAt = at(4)
+				p.Stack = Stack{Number: 9, Position: 1, Size: 1}
+			}),
+		},
+		ReviewRequests: []PR{
+			pr("theirs", func(p *PR) { p.RequestedUsers = []string{"joe"}; p.UpdatedAt = at(9) }),
+		},
+	}
+	var got []string
+	for _, a := range Decide(s, now, Options{}) {
+		got = append(got, a.URL)
+	}
+	want := []string{"theirs", "bottom", "top", "other-repo", "alone"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

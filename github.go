@@ -34,6 +34,22 @@ type PR struct {
 	RequestedUsers []string
 	RequestedTeams []string
 	Reviews        []Review // the latest review from each reviewer
+	Stack          Stack    // the zero Stack when the PR is not in a stack
+}
+
+// Stack is the place of a PR in a stack of PRs, such as one from `gh stack`.
+type Stack struct {
+	Number   int // unique in the repo
+	Position int // 1 is the PR closest to the base branch
+	Size     int
+}
+
+// Key identifies the stack across repos. It is "" when the PR is not in a stack.
+func (s Stack) Key(repo string) string {
+	if s.Number == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s#%d", repo, s.Number)
 }
 
 // Review is the latest review of one reviewer.
@@ -155,6 +171,7 @@ fragment pr on PullRequest {
     nodes { author { login } state submittedAt commit { oid } }
   }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+  stackEntry { position stack { number size } }
 }`
 
 // searchQuery runs one search per call. One call with three large searches
@@ -211,6 +228,13 @@ type gqlPR struct {
 			} `json:"commit"`
 		} `json:"nodes"`
 	} `json:"commits"`
+	StackEntry *struct {
+		Position int `json:"position"`
+		Stack    struct {
+			Number int `json:"number"`
+			Size   int `json:"size"`
+		} `json:"stack"`
+	} `json:"stackEntry"`
 }
 
 func (g gqlPR) toPR() PR {
@@ -249,6 +273,9 @@ func (g gqlPR) toPR() PR {
 	}
 	if len(g.Commits.Nodes) > 0 && g.Commits.Nodes[0].Commit.StatusCheckRollup != nil {
 		p.CI = g.Commits.Nodes[0].Commit.StatusCheckRollup.State
+	}
+	if e := g.StackEntry; e != nil {
+		p.Stack = Stack{Number: e.Stack.Number, Position: e.Position, Size: e.Stack.Size}
 	}
 	return p
 }

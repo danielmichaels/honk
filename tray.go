@@ -238,9 +238,16 @@ func (t *tray) render(actions []Action) {
 			return
 		}
 		lines = append(lines, line{title: fmt.Sprintf("%s (%d)", name, len(as))})
-		for _, a := range as {
+		for i, a := range as {
+			indent := ""
+			if h := stackHeader(as, i); h != "" {
+				lines = append(lines, line{title: h})
+			}
+			if a.Stack.Number != 0 {
+				indent = stackIndent
+			}
 			lines = append(lines, line{
-				title: fmt.Sprintf("%s %s · %s#%d  %s", kindIcon[a.Kind], a.Kind, shortRepo(a.Repo), a.Number, clip(a.Title, 50)),
+				title: fmt.Sprintf("%s%s %s · %s#%d%s  %s", indent, kindIcon[a.Kind], a.Kind, shortRepo(a.Repo), a.Number, stackTag(a.Stack), clip(a.Title, 50)),
 				url:   a.URL,
 			})
 		}
@@ -280,6 +287,29 @@ func (t *tray) render(actions []Action) {
 	default:
 		systray.SetTitle("🪿")
 	}
+}
+
+// stackIndent moves the PRs of a stack to the right of their stack header.
+// The menu font is proportional, so em spaces give a clear indent.
+const stackIndent = "\u2003\u2003"
+
+// stackHeader gives the header line for the stack that starts at as[i], or ""
+// when as[i] is not the first PR of a stack.
+func stackHeader(as []Action, i int) string {
+	a := as[i]
+	k := a.Stack.Key(a.Repo)
+	if k == "" || (i > 0 && as[i-1].Stack.Key(as[i-1].Repo) == k) {
+		return ""
+	}
+	return fmt.Sprintf("📚 %s stack · %d PRs", shortRepo(a.Repo), a.Stack.Size)
+}
+
+// stackTag shows the place of a PR in its stack, such as " (2/3)".
+func stackTag(s Stack) string {
+	if s.Number == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%d/%d)", s.Position, s.Size)
 }
 
 func clip(s string, n int) string {

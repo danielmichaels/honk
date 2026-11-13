@@ -51,6 +51,10 @@ honk gives each PR one action at most. The first rule that matches wins.
 
 honk skips drafts, and PRs with no update for 60 days (**Settings → Skip PRs idle for**).
 
+## Stacks
+
+honk groups the PRs of one stack, such as one from [`gh stack`](https://github.com/github/gh-stack). In each section of the menu, the stacks come first. Each stack has a header, and its PRs are indented below it, bottom of the stack first. A tag such as `(3/5)` shows the place of the PR in its stack. Merged PRs, and PRs that do not wait on you, do not show.
+
 ## When it honks
 
 honk polls every 2 minutes (**Settings → Check GitHub every**). It makes a sound only for an action that it did not see before. One poll makes one sound and one notification, even when it finds many actions. A honk wins over a chirp.

@@ -68,12 +68,15 @@ func runCheck(s Settings) error {
 		fmt.Println("Nothing waits on you. 🪿💤")
 		return nil
 	}
-	for _, a := range actions {
+	for i, a := range actions {
+		if h := stackHeader(actions, i); h != "" {
+			fmt.Println(h)
+		}
 		sound := "chirp"
 		if a.Honks(s.Options()) {
 			sound = "HONK"
 		}
-		fmt.Printf("%-5s %s %-12s %s#%d  %s\n      %s · %s\n", sound, kindIcon[a.Kind], a.Kind, a.Repo, a.Number, a.Title, a.Reason, a.URL)
+		fmt.Printf("%-5s %s %-12s %s#%d%s  %s\n      %s · %s\n", sound, kindIcon[a.Kind], a.Kind, a.Repo, a.Number, stackTag(a.Stack), a.Title, a.Reason, a.URL)
 	}
 	return nil
 }
