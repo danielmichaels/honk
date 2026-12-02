@@ -11,9 +11,10 @@ export type Scope = "linked" | "mine" | "reach" | "all";
 export type Mapping = "repo" | "exact" | "likely";
 
 // showIdle: also show the PRs that the menu hides as idle.
-export type Toggles = { scope: Scope; mapping: Mapping; showHidden: boolean; showIdle: boolean };
+// mentions: also show the body edges whose sentence does not say that the PR waits.
+export type Toggles = { scope: Scope; mapping: Mapping; showHidden: boolean; showIdle: boolean; mentions: boolean };
 
-export const defaultToggles: Toggles = { scope: "linked", mapping: "likely", showHidden: false, showIdle: false };
+export const defaultToggles: Toggles = { scope: "linked", mapping: "likely", showHidden: false, showIdle: false, mentions: false };
 
 // Member is one PR that a repo edge reaches. A repo edge runs from box to box
 // and stands for the repo edges of its members.
@@ -29,6 +30,8 @@ export type ViewEdge = {
   version?: string;
   bumped?: boolean;
   members?: Member[];
+  waits?: boolean;
+  quote?: string;
 };
 
 export type View = {
@@ -68,8 +71,9 @@ export function filterGraph(g: Graph, t: Toggles): View {
   const repos = new Set(g.repos.map((r) => r.id));
   const hidden = new Set(g.edits.hidden.map((h) => edgeID(h.kind, h.from, h.to)));
 
+  // The mapping picks among the go.mod kinds. Body edges do not depend on it.
   const kinds = mappingKinds[t.mapping];
-  let auto = g.edges.filter((e) => kinds.includes(e.kind));
+  let auto = g.edges.filter((e) => kinds.includes(e.kind) || (e.kind === "body" && (e.waits || t.mentions)));
   // The server sends an exact and a likely edge when both apply. Show one.
   const exact = new Set(auto.filter((e) => e.kind === "exact").map((e) => pair(e.from, e.to)));
   auto = auto.filter((e) => !(e.kind === "likely" && exact.has(pair(e.from, e.to))));
@@ -120,9 +124,9 @@ export function filterGraph(g: Graph, t: Toggles): View {
   const repoOf = (id: string) => prs.get(id)!.repo;
   const visible = (e: AutoEdge) => !hiddenAuto(e) || t.showHidden;
 
-  // A PR edge that shows stands for the repo edge of the same dependency.
+  // A go.mod PR edge that shows stands for the repo edge of the same dependency.
   const prShown = prEdges.filter((e) => onCanvas(e.from) && onCanvas(e.to) && visible(e));
-  const covered = new Set(prShown.filter((e) => !hiddenAuto(e)).map((e) => pair(repoOf(e.from), e.to)));
+  const covered = new Set(prShown.filter((e) => !hiddenAuto(e) && e.kind !== "body").map((e) => pair(repoOf(e.from), e.to)));
   const repoEdges = auto.filter((e) => e.kind === "repo" && onCanvas(e.to) && !covered.has(pair(e.from, e.to)) && visible(e));
 
   // A box shows for its PRs, and for the repo edges that bring it in. With
@@ -144,6 +148,7 @@ export function filterGraph(g: Graph, t: Toggles): View {
     hidden: hiddenAuto(e),
     module: e.module,
     version: e.version,
+    ...(e.kind === "body" ? { waits: !!e.waits, quote: e.quote } : {}),
   }));
 
   // Repo edges run from box to box.

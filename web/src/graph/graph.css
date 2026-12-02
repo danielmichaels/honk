@@ -6,6 +6,7 @@
   --repo: #868e96;
   --exact: #1c7ed6;
   --manual: #ae3ec9;
+  --body: #0ca678;
   --bumped: #e8590c;
 }
 
@@ -283,6 +284,16 @@ h1 {
   stroke: var(--manual);
 }
 
+.react-flow__edge.body .react-flow__edge-path {
+  stroke: var(--body);
+  stroke-width: 2;
+}
+
+.react-flow__edge.body.mention .react-flow__edge-path {
+  stroke-width: 1.5;
+  stroke-dasharray: 10 3 2 3;
+}
+
 .react-flow__edge.hidden {
   opacity: 0.4;
 }
@@ -368,6 +379,16 @@ h1 {
   stroke: var(--manual);
 }
 
+.legend .body line {
+  stroke: var(--body);
+}
+
+.legend .mention line {
+  stroke: var(--body);
+  stroke-width: 1.5;
+  stroke-dasharray: 8 2 2 2;
+}
+
 .legend .hidden line {
   stroke: var(--repo);
   stroke-dasharray: 1 3;
@@ -379,6 +400,13 @@ h1 {
   flex-direction: column;
   gap: 6px;
   max-width: 360px;
+}
+
+.edge-info .quote {
+  margin: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--body);
+  font-style: italic;
 }
 
 .edge-info button {

@@ -153,6 +153,7 @@ const (
 	EdgeRepo   EdgeKind = "repo"   // the dependency repo → the dependent PR's repo
 	EdgeExact  EdgeKind = "exact"  // an open PR that holds the pinned SHA → the dependent PR
 	EdgeLikely EdgeKind = "likely" // one of your open PRs in the dependency repo → the dependent PR
+	EdgeBody   EdgeKind = "body"   // an open PR that a PR body names → the PR whose body names it
 )
 
 // DepEdge is one candidate edge. It always points from the dependency to the
@@ -167,6 +168,8 @@ type DepEdge struct {
 	ToRepo   string   `json:"to_repo"`
 	ToPR     string   `json:"to_pr"`
 	Bumped   bool     `json:"bumped,omitempty"` // the dependent PR adds the module or moves its version up
+	Waits    bool     `json:"waits,omitempty"`  // a body edge whose sentence says that the PR waits
+	Quote    string   `json:"quote,omitempty"`  // the sentence of a body edge
 }
 
 // DepGraph is what the reader knows after its last run.

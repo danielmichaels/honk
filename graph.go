@@ -94,6 +94,8 @@ type AutoEdge struct {
 	Module  string   `json:"module"`
 	Version string   `json:"version"`
 	Bumped  bool     `json:"bumped,omitempty"` // the dependent PR adds the module or moves its version up
+	Waits   bool     `json:"waits,omitempty"`  // a body edge whose sentence says that the PR waits
+	Quote   string   `json:"quote,omitempty"`  // the sentence of a body edge
 }
 
 func repoID(repo string) string { return strings.ToLower(repo) }
@@ -231,10 +233,13 @@ func buildGraph(in graphInput) Graph {
 		}
 		if i, ok := seen[k]; ok {
 			g.Edges[i].Bumped = g.Edges[i].Bumped || e.Bumped
+			if e.Waits && !g.Edges[i].Waits {
+				g.Edges[i].Waits, g.Edges[i].Quote = true, e.Quote
+			}
 			continue
 		}
 		seen[k] = len(g.Edges)
-		g.Edges = append(g.Edges, AutoEdge{From: from, To: to, Kind: e.Kind, Module: e.Module, Version: e.Version, Bumped: e.Bumped})
+		g.Edges = append(g.Edges, AutoEdge{From: from, To: to, Kind: e.Kind, Module: e.Module, Version: e.Version, Bumped: e.Bumped, Waits: e.Waits, Quote: e.Quote})
 	}
 
 	for _, r := range repos {
@@ -370,7 +375,7 @@ func (e *GraphEdit) check() error {
 			return errors.New("an auto edge goes from a repo or a PR to a PR")
 		}
 		switch e.Kind {
-		case EdgeRepo, EdgeExact, EdgeLikely:
+		case EdgeRepo, EdgeExact, EdgeLikely, EdgeBody:
 		default:
 			return errors.New("unknown edge kind")
 		}

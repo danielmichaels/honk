@@ -39,7 +39,7 @@ function fixture(): Graph {
 
 const nodesOf = async (...a: Parameters<typeof layout>) => (await layout(...a)).nodes;
 const ids = (v: { edges: { id: string }[] }) => v.edges.map((e) => e.id).sort();
-const t = (over: Partial<Toggles>): Toggles => ({ scope: "all", mapping: "likely", showHidden: false, showIdle: false, ...over });
+const t = (over: Partial<Toggles>): Toggles => ({ scope: "all", mapping: "likely", showHidden: false, showIdle: false, mentions: false, ...over });
 
 test("mapping picks the edge kinds, and exact wins over likely", () => {
   const g = fixture();
@@ -182,7 +182,52 @@ test("a repo box with no shown PR stays for its repo edge", () => {
 });
 
 test("the default shows PRs linked to PRs, with exact and likely edges", () => {
-  assert.deepEqual(defaultToggles, { scope: "linked", mapping: "likely", showHidden: false, showIdle: false });
+  assert.deepEqual(defaultToggles, { scope: "linked", mapping: "likely", showHidden: false, showIdle: false, mentions: false });
+});
+
+// cp#5098's body says "Needs pc#21". Its body also names svc#9 in passing.
+function bodyFixture(): Graph {
+  const g = fixture();
+  g.repos.push({ id: "ce/cp", name: "ce/cp" }, { id: "sio/pc", name: "sio/pc" });
+  g.prs.push(pr("ce/cp", 5098, "mine"), pr("sio/pc", 21, "reached"));
+  const body = { module: "", version: "" };
+  g.edges.push(
+    { from: "sio/pc#21", to: "ce/cp#5098", kind: "body", waits: true, quote: "Needs sio/pc#21 (the submodule points at its head)", ...body },
+    { from: "nex/svc#9", to: "ce/cp#5098", kind: "body", quote: "See nex/svc#9.", ...body },
+  );
+  return g;
+}
+
+test("a body edge that waits links PRs by default, and a mention needs its toggle", () => {
+  const g = bodyFixture();
+  const v = filterGraph(g, defaultToggles);
+  assert.ok(v.prs.some((p) => p.id === "sio/pc#21"));
+  assert.ok(!v.prs.some((p) => p.id === "nex/svc#9"));
+  const waits = v.edges.find((e) => e.id === "body:sio/pc#21->ce/cp#5098");
+  assert.equal(waits?.waits, true);
+  assert.equal(waits?.quote, "Needs sio/pc#21 (the submodule points at its head)");
+  assert.ok(!ids(v).includes("body:nex/svc#9->ce/cp#5098"));
+
+  const on = filterGraph(g, { ...defaultToggles, mentions: true });
+  assert.ok(on.prs.some((p) => p.id === "nex/svc#9"));
+  assert.equal(on.edges.find((e) => e.id === "body:nex/svc#9->ce/cp#5098")?.waits, false);
+
+  // The mapping picks go.mod edges only.
+  assert.ok(ids(filterGraph(g, { ...defaultToggles, mapping: "repo" })).includes("body:sio/pc#21->ce/cp#5098"));
+});
+
+test("a body edge hides as other auto edges do, and does not stand for a repo edge", () => {
+  const g = bodyFixture();
+  g.edges.push({ from: "sio/pc", to: "ce/cp#5098", kind: "repo", module: "github.com/sio/pc", version: "v0.0.0-x", bumped: true });
+  const v = filterGraph(g, defaultToggles);
+  assert.ok(ids(v).includes("repo:sio/pc->ce/cp"));
+
+  const e = v.edges.find((e) => e.kind === "body")!;
+  assert.deepEqual(autoEdges(e), [{ from: "sio/pc#21", to: "ce/cp#5098", kind: "body" }]);
+  g.edits.hidden.push(...autoEdges(e));
+  const hidden = filterGraph(g, defaultToggles);
+  assert.ok(!ids(hidden).includes(e.id));
+  assert.equal(filterGraph(g, { ...defaultToggles, showHidden: true }).edges.find((x) => x.id === e.id)?.hidden, true);
 });
 
 // The live case: CE/nex#227 bumps example-org/engine, where your PR nex#529 is

@@ -26,6 +26,7 @@ const colors: Record<ViewEdge["kind"], string> = {
   repo: "#868e96",
   exact: "#1c7ed6",
   likely: "#1c7ed6",
+  body: "#0ca678",
   manual: "#ae3ec9",
 };
 
@@ -35,7 +36,17 @@ const kindNames: Record<ViewEdge["kind"], string> = {
   repo: "repo",
   exact: "exact",
   likely: "likely",
+  body: "body",
   manual: "yours",
+};
+
+// The legend's entries: an edge kind, or one of its styles.
+type LegendKey = ViewEdge["kind"] | "bumped" | "mention";
+
+const legendNames: Partial<Record<LegendKey, string>> = {
+  bumped: "repo, bumped",
+  body: "body, waits",
+  mention: "body, mention",
 };
 
 const isPR = (id: string) => id.includes("#");
@@ -182,7 +193,14 @@ function GraphPage() {
       const selected = new Set(prev.filter((e) => e.selected).map((e) => e.id));
       return laid.view.edges.map((e): DepEdge => {
         const lit = focus !== undefined && (e.from === focus || e.to === focus || !!e.members?.some((m) => m.pr === focus));
-        const cls = [e.kind, e.kind === "repo" && e.bumped && "bumped", e.hidden && "hidden", lit && "lit", focus && !lit && "dim"]
+        const cls = [
+          e.kind,
+          e.kind === "repo" && e.bumped && "bumped",
+          e.kind === "body" && !e.waits && "mention",
+          e.hidden && "hidden",
+          lit && "lit",
+          focus && !lit && "dim",
+        ]
           .filter(Boolean)
           .join(" ");
         const route = laid.routes[e.id];
@@ -300,6 +318,14 @@ function GraphPage() {
             />
             Show idle
           </label>
+          <label title="Show the PRs that a PR body names without saying that the PR waits on them">
+            <input
+              type="checkbox"
+              checked={toggles.mentions}
+              onChange={(e) => setToggles({ ...toggles, mentions: e.target.checked })}
+            />
+            Show mentions
+          </label>
           <button onClick={resetLayout} disabled={!graph}>
             Reset layout
           </button>
@@ -331,14 +357,16 @@ function GraphPage() {
             >
               <Controls position="bottom-right" showInteractive={false} />
               <Panel position="bottom-left" className="legend">
-                {(["repo", "bumped", "exact", "likely", "manual"] as const).map((k) => (
-                  <span key={k} className={k}>
-                    <svg width="28" height="8">
-                      <line x1="0" y1="4" x2="28" y2="4" />
-                    </svg>
-                    {k === "bumped" ? "repo, bumped" : kindNames[k]}
-                  </span>
-                ))}
+                {(["repo", "bumped", "exact", "likely", "body", ...(toggles.mentions ? ["mention" as const] : []), "manual"] as const).map(
+                  (k: LegendKey) => (
+                    <span key={k} className={k}>
+                      <svg width="28" height="8">
+                        <line x1="0" y1="4" x2="28" y2="4" />
+                      </svg>
+                      {legendNames[k] ?? kindNames[k as ViewEdge["kind"]]}
+                    </span>
+                  ),
+                )}
                 {toggles.showHidden && (
                   <span className="hidden">
                     <svg width="28" height="8">
@@ -351,8 +379,10 @@ function GraphPage() {
               {selectedEdge && (
                 <Panel position="top-right" className="edge-info">
                   <div>
-                    {kindNames[selectedEdge.kind]} edge: {selectedEdge.from} → {selectedEdge.to}
+                    {kindNames[selectedEdge.kind]} edge{selectedEdge.kind === "body" && !selectedEdge.waits && ", mention"}:{" "}
+                    {selectedEdge.from} → {selectedEdge.to}
                   </div>
+                  {selectedEdge.quote && <blockquote className="quote">{selectedEdge.quote}</blockquote>}
                   {selectedEdge.members ? (
                     selectedEdge.members.map((m) => (
                       <div key={m.pr} className="muted">
@@ -380,7 +410,7 @@ function GraphPage() {
               {noEdges && (
                 <Panel position="top-center" className="none">
                   {noDeps
-                    ? "No dependencies found in go.mod. Drag from a handle to draw one."
+                    ? "No dependencies found in go.mod or PR bodies. Drag from a handle to draw one."
                     : "The toggles or hidden edges hide every edge. Change them to see more."}
                 </Panel>
               )}

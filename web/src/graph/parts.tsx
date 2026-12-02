@@ -116,7 +116,14 @@ export function DepEdgeView(p: EdgeProps<DepEdge>) {
   const note = e ? noteOf(e, extra) : "";
   return (
     <>
-      <BaseEdge path={path} markerEnd={p.markerEnd} interactionWidth={14} />
+      {e?.quote ? (
+        <g>
+          <title>{`“${e.quote}”`}</title>
+          <BaseEdge path={path} markerEnd={p.markerEnd} interactionWidth={14} />
+        </g>
+      ) : (
+        <BaseEdge path={path} markerEnd={p.markerEnd} interactionWidth={14} />
+      )}
       {note && (
         <EdgeLabelRenderer>
           <div

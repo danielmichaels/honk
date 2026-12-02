@@ -1,6 +1,6 @@
 // The JSON of GET /api/graph. It matches Graph in graph.go.
 
-export type EdgeKind = "repo" | "exact" | "likely";
+export type EdgeKind = "repo" | "exact" | "likely" | "body";
 
 export type RepoNode = { id: string; name: string };
 
@@ -31,6 +31,8 @@ export type AutoEdge = {
   module: string;
   version: string;
   bumped?: boolean; // the dependent PR adds the module or moves its version up
+  waits?: boolean; // a body edge whose sentence says that the PR waits
+  quote?: string; // the sentence of a body edge
 };
 
 export type ManualEdge = { from: string; to: string };
