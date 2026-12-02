@@ -74,20 +74,28 @@ func runMCP(ctx context.Context) error {
 }
 
 func listPRs(ctx context.Context, _ *mcp.CallToolRequest, in ListPRsInput) (*mcp.CallToolResult, PRList, error) {
+	out, err := fetchPRList(ctx, in.IncludeIdle)
+	if err != nil {
+		return nil, PRList{}, err
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out.Text()}}}, out, nil
+}
+
+// fetchPRList polls GitHub now.
+func fetchPRList(ctx context.Context, includeIdle bool) (PRList, error) {
 	// Load the settings on each call, so a change in the menu works at once.
 	settings, _ := LoadSettings()
 	token, _, err := FindToken(ctx)
 	if err != nil {
-		return nil, PRList{}, err
+		return PRList{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	snap, err := NewClient(token).Fetch(ctx, settings.ExcludeOrgs)
 	if err != nil {
-		return nil, PRList{}, err
+		return PRList{}, err
 	}
-	out := buildPRList(snap, time.Now(), settings.Options(), in.IncludeIdle)
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out.Text()}}}, out, nil
+	return buildPRList(snap, time.Now(), settings.Options(), includeIdle), nil
 }
 
 func buildPRList(snap *Snapshot, now time.Time, opt Options, includeIdle bool) PRList {

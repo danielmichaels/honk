@@ -1,7 +1,10 @@
+.task
 honk
 honk.app/
 honk.icns
 honk.iconset/
+web/dist/
+web/node_modules/
 
 # OS
 .DS_Store

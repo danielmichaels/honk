@@ -1,5 +1,5 @@
 // icon.swift draws the honk app icon: the goose emoji from the system font on a
-// pond-colored squircle. `make app` runs it, so the repo holds no emoji art.
+// pond-colored squircle. `task app` runs it, so the repo holds no emoji art.
 //
 //   swift tools/icon.swift out.png
 import AppKit

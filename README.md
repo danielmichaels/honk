@@ -6,16 +6,24 @@ honk talks only to `api.github.com`. It uses your `gh` login or a personal acces
 
 ## Start
 
-The sounds are in [Git LFS](https://git-lfs.com). Install it before you clone, or run `git lfs pull` after. Without LFS, `make test` fails, because the build would embed an LFS pointer and not the honk. For the same reason, `go install github.com/joeriddles/honk@latest` does not work.
+The sounds are in [Git LFS](https://git-lfs.com). Install it before you clone, or run `git lfs pull` after. Without LFS, `task test` fails, because the build would embed an LFS pointer and not the honk. For the same reason, `go install github.com/joeriddles/honk@latest` does not work.
+
+The build uses [Task](https://taskfile.dev). Install it with `brew install go-task`.
 
 ```bash
-make check    # print what waits on you, then exit
-make sound    # play the honk and the chirp
-make install  # build honk.app into ~/Applications
+task check    # print what waits on you, then exit
+task sound    # play the honk and the chirp
+task install  # build honk.app into ~/Applications
 open ~/Applications/honk.app
 ```
 
-To start honk at login, turn on **Settings → Start at login**, or run `make login`. To stop that, turn it off, or run `make logout`.
+To start honk at login, turn on **Settings → Start at login**, or run `task login`. To stop that, turn it off, or run `task logout`.
+
+## Web UI
+
+Click **Open UI** in honk's menu to open a page in your browser with the same lists as `list_prs`. The page talks only to honk, never to GitHub. It shows the result of honk's last poll, the same as the menu. **Refresh** tells honk to poll now. The server listens only on `127.0.0.1`.
+
+The page is a React app in `web/`. The build needs Node, and `task build` runs `npm ci` and `npm run build` for you. Go embeds the result, `web/dist`. To change the page with live reload, click **Open UI**, then run `HONK_URL=<the address of the page> npm run dev` in `web/`.
 
 ## Token
 
@@ -85,7 +93,7 @@ Change everything in honk's menu, under **Settings**. A change works at once. ho
 honk is also an MCP server. Claude Code can then tell you what waits on you. Add it with:
 
 ```bash
-make mcp
+task mcp
 ```
 
 This installs honk.app and runs `claude mcp add --scope user honk -- ~/Applications/honk.app/Contents/MacOS/honk -mcp`. Then ask Claude Code "check on my open PRs".
@@ -109,7 +117,7 @@ Two flags help when you test: `honk -check` prints what waits on you, then exits
 | `login_darwin.go` | Writes or removes the LaunchAgent for Start at login. |
 | `notify_darwin.go`, `notify_darwin.m` | Posts native macOS notifications from honk.app. A click opens the PR. Outside the bundle, it falls back to `osascript`. |
 | `notify_other.go` | Posts notifications with `notify-send` on Linux and BSD. |
-| `tools/icon.swift` | Draws the app icon: the goose emoji from the system font on a pond-blue squircle. `make app` runs it, so the repo holds no emoji art. |
+| `tools/icon.swift` | Draws the app icon: the goose emoji from the system font on a pond-blue squircle. `task app` runs it, so the repo holds no emoji art. |
 | `tray.go` | The menubar, built on [`fyne.io/systray`](https://github.com/fyne-io/systray). |
 
 Each poll makes three GraphQL calls and one REST call. One poll costs about 6 points. At the default interval, that is about 180 of your 5,000 points an hour. A poll takes about 10 seconds.

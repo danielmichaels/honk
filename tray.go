@@ -34,10 +34,16 @@ type tray struct {
 	status  *systray.MenuItem
 	mute    *systray.MenuItem
 	refresh chan struct{}
+	uiURL   string // empty until the first click on Open UI
+
+	// The web UI reads the result of the last poll, so it shows what the menu shows.
+	snap    *Snapshot
+	pollErr error
+	polled  chan struct{} // closed at the end of each poll
 }
 
 func runTray(s Settings) {
-	t := &tray{settings: s, seenOrgs: map[string]bool{}, refresh: make(chan struct{}, 1)}
+	t := &tray{settings: s, seenOrgs: map[string]bool{}, refresh: make(chan struct{}, 1), polled: make(chan struct{})}
 	systray.Run(t.onReady, func() { slog.Info("quit") })
 }
 
@@ -72,6 +78,7 @@ func (t *tray) onReady() {
 	systray.AddSeparator()
 	t.status = systray.AddMenuItem("Starting…", "")
 	t.status.Disable()
+	openUI := systray.AddMenuItem("Open UI", "Show your PRs in the browser")
 	refresh := systray.AddMenuItem("Refresh now", "Poll GitHub now")
 	t.mute = systray.AddMenuItemCheckbox("Mute", "No sounds and no notifications", t.state.Muted)
 	t.buildSettings()
@@ -80,6 +87,8 @@ func (t *tray) onReady() {
 	go func() {
 		for {
 			select {
+			case <-openUI.ClickedCh:
+				t.openUI()
 			case <-refresh.ClickedCh:
 				t.poke()
 			case <-t.mute.ClickedCh:
@@ -103,6 +112,46 @@ func (t *tray) onReady() {
 	go t.loop()
 }
 
+// openUI starts the web UI server on the first click, then opens it.
+func (t *tray) openUI() {
+	if t.uiURL == "" {
+		u, err := startUI(t.prList)
+		if err != nil {
+			slog.Warn("start ui", "err", err)
+			return
+		}
+		t.uiURL = u
+	}
+	openBrowser(t.uiURL)
+}
+
+// prList is the PR list of the last poll. With refresh, it polls now and waits.
+func (t *tray) prList(ctx context.Context, includeIdle, refresh bool) (PRList, error) {
+	t.mu.Lock()
+	snap, done := t.snap, t.polled
+	t.mu.Unlock()
+	if refresh || snap == nil {
+		if refresh {
+			t.poke()
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return PRList{}, ctx.Err()
+		}
+	}
+	t.mu.Lock()
+	snap, err := t.snap, t.pollErr
+	t.mu.Unlock()
+	if err != nil {
+		return PRList{}, err
+	}
+	if snap == nil {
+		return PRList{}, fmt.Errorf("honk did not poll GitHub yet")
+	}
+	return buildPRList(snap, time.Now(), t.settingsNow().Options(), includeIdle), nil
+}
+
 func (t *tray) poke() {
 	select {
 	case t.refresh <- struct{}{}:
@@ -124,12 +173,18 @@ func (t *tray) loop() {
 				client = NewClient(token)
 			}
 		}
+		var err error
 		if client != nil {
-			if err := t.poll(ctx, client); err != nil {
+			if err = t.poll(ctx, client); err != nil {
 				t.fail(err)
 				client = nil // a bad token is the usual cause; get a new one
 			}
 		}
+		t.mu.Lock()
+		t.pollErr = err
+		close(t.polled)
+		t.polled = make(chan struct{})
+		t.mu.Unlock()
 		// A new timer each time, so a change of the poll interval works at once.
 		timer := time.NewTimer(t.settingsNow().Interval())
 		select {
@@ -152,6 +207,7 @@ func (t *tray) poll(ctx context.Context, c *Client) error {
 	actions := Decide(snap, now, s.Options())
 
 	t.mu.Lock()
+	t.snap = snap
 	for _, o := range snap.Orgs() {
 		t.seenOrgs[o] = true
 	}
