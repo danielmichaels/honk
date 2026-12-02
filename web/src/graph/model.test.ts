@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout } from "./layout.ts";
-import { autoEdges, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, PAD, roundPath, routesOf, type Rect, type Toggles } from "./model.ts";
+import { autoEdges, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, PAD, pileMoves, pruneFanned, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Rect, type Toggles } from "./model.ts";
 import type { Graph, PRNode } from "./types.ts";
 
 const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
@@ -499,4 +499,189 @@ test("Show hidden does not change the label of a box edge to a PR that shows onl
     assert.deepEqual([m.x, m.y, m.ports], [n.x, n.y, n.ports], n.id);
     if (n.id !== "t") assert.deepEqual([m.w, m.h], [n.w, n.h], n.id);
   }
+});
+
+// o/app#101..104 are a stack of four. #104 is idle. lib#5 changes the
+// module that #102 and #103 use, and #101's body says that #102 waits on it.
+function stackFixture(): Graph {
+  const sid = "o/app#stack-9";
+  const at = (n: number, position: number): PRNode => ({ ...pr("o/app", n, "mine"), stack: { id: sid, position, size: 4 } });
+  const dep = { module: "github.com/o/lib", version: "v0.0.0-x" };
+  return {
+    me: "me",
+    repos: ["o/app", "o/lib", "o/other"].map((id) => ({ id, name: id })),
+    stacks: [{ id: sid, repo: "o/app", number: 9, size: 4 }],
+    // The server sorts by number, and the stack order differs from it here.
+    prs: [at(101, 2), at(102, 1), at(103, 3), { ...at(104, 4), idle: true }, pr("o/lib", 5, "mine"), pr("o/other", 7, "snapshot")],
+    edges: [
+      { from: "o/lib#5", to: "o/app#103", kind: "exact", ...dep },
+      { from: "o/lib#5", to: "o/app#101", kind: "exact", ...dep },
+      { from: "o/app#102", to: "o/app#101", kind: "body", waits: true, quote: "Needs #102", module: "", version: "" },
+    ],
+    edits: { manual: [{ from: "o/app#103", to: "o/other#7" }], hidden: [], places: {} },
+  };
+}
+
+const SID = "o/app#stack-9";
+const fanOut = new Set([SID]);
+
+test("a stack holds its shown PRs, bottom first, and its header counts the whole stack", () => {
+  const v = filterGraph(stackFixture(), defaultToggles);
+  assert.deepEqual(v.stacks, [
+    { id: SID, repo: "o/app", number: 9, size: 4, members: ["o/app#102", "o/app#101", "o/app#103"], folded: true, head: "1 of 4" },
+  ]);
+  const fanned = filterGraph(stackFixture(), defaultToggles, fanOut).stacks[0];
+  assert.equal(fanned.folded, false);
+  assert.equal(fanned.head, "3 of 4 PRs");
+
+  // When the bottom PR does not show, the next one is on top.
+  const g = stackFixture();
+  g.prs.find((p) => p.id === "o/app#102")!.idle = true;
+  const top = filterGraph(g, defaultToggles).stacks[0];
+  assert.deepEqual(top.members, ["o/app#101", "o/app#103"]);
+  assert.equal(top.head, "2 of 4");
+});
+
+test("an edge to a folded stack ends on the stack, with a label that names its PRs", () => {
+  const v = filterGraph(stackFixture(), defaultToggles);
+  assert.deepEqual(ids(v), ["exact:o/lib#5->o/app#stack-9", "manual:o/app#stack-9->o/other#7"]);
+  const lib = v.edges.find((e) => e.kind === "exact")!;
+  assert.equal(lib.to, SID);
+  assert.deepEqual(lib.under?.map((u) => u.to), ["o/app#103", "o/app#101"]);
+  assert.equal(noteOf(lib), "#101, #103");
+  assert.equal(noteOf(v.edges.find((e) => e.kind === "manual")!), "#103");
+  assert.deepEqual(elkGraph(v).edges?.find((e) => e.id === lib.id)?.labels?.[0].text, "#101, #103");
+});
+
+test("an edge to a fanned stack goes back to its card, and stack edges join the cards", () => {
+  const v = filterGraph(stackFixture(), defaultToggles, fanOut);
+  assert.deepEqual(ids(v), [
+    "body:o/app#102->o/app#101",
+    "exact:o/lib#5->o/app#101",
+    "exact:o/lib#5->o/app#103",
+    "manual:o/app#103->o/other#7",
+    "stack:o/app#101->o/app#103",
+    "stack:o/app#102->o/app#101",
+  ]);
+  assert.ok(v.edges.every((e) => !e.under && !e.note));
+  // ELK sees the stack as one node, so the edges inside it do not go to ELK.
+  assert.deepEqual(elkGraph(v).edges?.map((e) => e.id).sort(), [
+    "exact:o/lib#5->o/app#101",
+    "exact:o/lib#5->o/app#103",
+    "manual:o/app#103->o/other#7",
+  ]);
+});
+
+test("a delete on a folded edge hides or deletes each PR edge under it", () => {
+  const g = stackFixture();
+  const v = filterGraph(g, defaultToggles);
+  const lib = v.edges.find((e) => e.kind === "exact")!;
+  assert.deepEqual(removeEdits(lib), [
+    { op: "hide_edge", from: "o/lib#5", to: "o/app#103", kind: "exact" },
+    { op: "hide_edge", from: "o/lib#5", to: "o/app#101", kind: "exact" },
+  ]);
+  assert.deepEqual(removeEdits(v.edges.find((e) => e.kind === "manual")!), [
+    { op: "delete_edge", from: "o/app#103", to: "o/other#7" },
+  ]);
+
+  g.edits.hidden = autoEdges(lib);
+  const shown = filterGraph(g, { ...defaultToggles, showHidden: true });
+  const hidden = shown.edges.find((e) => e.id === "exact:o/lib#5->o/app#stack-9:hidden")!;
+  assert.equal(hidden.hidden, true);
+  assert.equal(noteOf(hidden), "");
+  assert.deepEqual(unhideEdits(hidden).map((e) => e.op), ["unhide_edge", "unhide_edge"]);
+});
+
+test("a folded stack shows its top card, and a fanned one a column with routes to the cards", async () => {
+  const g = stackFixture();
+  // A place from before the stack, and a place of the stack in its box.
+  g.edits.places = { "o/app#101": { parent: "o/app", x: 500, y: 500 }, [SID]: { parent: "o/app", x: 40, y: 60 } };
+
+  const folded = await nodesOf(filterGraph(g, defaultToggles), g.edits.places);
+  const inStack = folded.filter((n) => n.parent === SID);
+  assert.deepEqual(inStack.map((n) => n.id), ["o/app#102"]);
+  const stack = folded.find((n) => n.id === SID)!;
+  assert.deepEqual([stack.parent, stack.x, stack.y], ["o/app", 40, 60]);
+  assert.ok(folded.findIndex((n) => n.id === SID) < folded.findIndex((n) => n.id === "o/app#102"), "the stack comes before its card");
+
+  const v = filterGraph(g, defaultToggles, fanOut);
+  const { nodes, routes } = await layout(v, {});
+  const at = new Map(nodes.map((n) => [n.id, n]));
+  const col = ["o/app#102", "o/app#101", "o/app#103"].map((id) => at.get(id)!);
+  assert.ok(col.every((c) => c.parent === SID && c.x === col[0].x));
+  assert.ok(col[0].y < col[1].y && col[1].y < col[2].y, "the bottom PR is first");
+  const s = at.get(SID)!;
+  const app = at.get("o/app")!;
+  assert.ok(s.h >= col[2].y + col[2].h, "the stack holds its column");
+
+  // The edge from lib#5 ends on the right side of card #103, level with its port.
+  const e = "exact:o/lib#5->o/app#103";
+  const end = routes[e].points.at(-1)!;
+  const card = col[2];
+  assert.ok(Math.abs(end.x - (app.x + s.x + card.x + card.w)) <= 1, `${end.x}`);
+  assert.ok(Math.abs(end.y - (app.y + s.y + card.y + card.ports![inPort(e)])) <= 1, `${end.y}`);
+});
+
+test("with Show hidden, a fanned stack holds a card of a hidden edge, and does not overlap the cards below it", async () => {
+  const g = stackFixture();
+  g.prs.push(pr("o/app", 200, "mine"), pr("o/app", 201, "mine"));
+  g.edges.push(
+    { from: "o/lib#5", to: "o/app#200", kind: "exact", module: "m", version: "v" },
+    { from: "o/lib#5", to: "o/app#201", kind: "exact", module: "m", version: "v" },
+  );
+  g.edits.hidden = [{ from: "o/lib#5", to: "o/app#103", kind: "exact" }];
+  g.edits.manual = [];
+  const v = filterGraph(g, { ...defaultToggles, showHidden: true }, fanOut);
+  assert.deepEqual(v.stacks[0].members, ["o/app#102", "o/app#101", "o/app#103"]);
+  assert.ok(v.extra.includes("o/app#103"));
+  const nodes = await nodesOf(v, {});
+  const s = nodes.find((n) => n.id === SID)!;
+  const last = nodes.find((n) => n.id === "o/app#103")!;
+  assert.equal(last.parent, SID);
+  assert.ok(last.y + last.h <= s.h, "the stack holds its last card");
+  const meets = (a: Laid, b: Laid) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  for (const n of nodes.filter((n) => n.parent === "o/app" && n.id !== SID)) assert.ok(!meets(s, n), `the stack overlaps ${n.id}`);
+});
+
+test("a drag of cards in two stacks moves each stack by its own card's distance, with one move per stack", () => {
+  const start: PileStart = {
+    cards: new Map([
+      ["a#1", { stack: "a#stack-1", at: { x: 8, y: 26 } }],
+      ["a#2", { stack: "a#stack-1", at: { x: 8, y: 126 } }],
+      ["b#1", { stack: "b#stack-2", at: { x: 8, y: 126 } }],
+    ]),
+    stacks: new Map([
+      ["a#stack-1", { x: 100, y: 50 }],
+      ["b#stack-2", { x: 300, y: 400 }],
+    ]),
+  };
+  const moves = pileMoves(start, [
+    { id: "a#1", position: { x: 18, y: 46 } },
+    { id: "a#2", position: { x: 18, y: 146 } },
+    { id: "b#1", position: { x: 18, y: 146 } },
+    { id: "c#9", position: { x: 1, y: 2 } },
+  ]);
+  assert.deepEqual(moves, [
+    { id: "a#stack-1", position: { x: 110, y: 70 } },
+    { id: "b#stack-2", position: { x: 310, y: 420 } },
+    { id: "c#9", position: { x: 1, y: 2 } },
+  ]);
+  // At drag stop the cards have no position: one move goes out for each stack.
+  assert.deepEqual(pileMoves(start, [{ id: "a#1" }, { id: "a#2" }, { id: "b#1" }]).map((m) => m.id), ["a#stack-1", "b#stack-2"]);
+});
+
+test("the page forgets the fanned stacks that the graph no longer has", () => {
+  const kept = pruneFanned(new Set([SID, "o/app#stack-1"]), stackFixture());
+  assert.deepEqual([...kept], [SID]);
+});
+
+test("with Show hidden, a folded stack can unhide a hidden edge between its members", () => {
+  const g = stackFixture();
+  g.edits.hidden = [{ from: "o/app#102", to: "o/app#101", kind: "body" }];
+  assert.equal(filterGraph(g, defaultToggles).stacks[0].inner, undefined);
+  const s = filterGraph(g, { ...defaultToggles, showHidden: true }).stacks[0];
+  assert.equal(s.inner?.note, "#102 → #101");
+  assert.deepEqual(unhideEdits(s.inner!), [{ op: "unhide_edge", from: "o/app#102", to: "o/app#101", kind: "body" }]);
+  // Fanned, the hidden edge shows between the cards, as before.
+  assert.ok(ids(filterGraph(g, { ...defaultToggles, showHidden: true }, fanOut)).includes("body:o/app#102->o/app#101"));
 });

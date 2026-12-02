@@ -8,6 +8,7 @@
   --manual: #ae3ec9;
   --body: #0ca678;
   --bumped: #e8590c;
+  --stack: #f08c00;
 }
 
 body {
@@ -81,6 +82,7 @@ h1 {
 /* Nodes */
 
 .react-flow__node-repo,
+.react-flow__node-stack,
 .react-flow__node-pr {
   padding: 0;
   border: 0;
@@ -117,6 +119,58 @@ h1 {
   color: var(--muted);
 }
 
+.stack-box {
+  position: relative;
+  height: 100%;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--stack) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--stack) 6%, Canvas);
+}
+
+.stack-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--stack) 70%, CanvasText);
+}
+
+.stack-head .count {
+  margin-left: auto;
+  font-weight: normal;
+  color: var(--muted);
+}
+
+.stack-head .fan {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.stack-head .fan:hover {
+  background: color-mix(in srgb, var(--stack) 18%, transparent);
+}
+
+/* The cards under the top card of a folded stack. */
+.pile-layer {
+  position: absolute;
+  width: 260px;
+  height: 76px;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+}
+
 .card {
   position: relative;
   height: 100%;
@@ -133,6 +187,7 @@ h1 {
 }
 
 .react-flow__node.selected .repo-box,
+.react-flow__node.selected .stack-box,
 .react-flow__node.selected .card {
   border-color: var(--exact);
   box-shadow: 0 0 0 1px var(--exact);
@@ -294,6 +349,11 @@ h1 {
   stroke-dasharray: 10 3 2 3;
 }
 
+.react-flow__edge.stack .react-flow__edge-path {
+  stroke: var(--stack);
+  stroke-width: 2;
+}
+
 .react-flow__edge.hidden {
   opacity: 0.4;
 }
@@ -323,6 +383,19 @@ h1 {
   white-space: nowrap;
 }
 
+.edge-note.exact,
+.edge-note.likely {
+  color: var(--exact);
+}
+
+.edge-note.body {
+  color: var(--body);
+}
+
+.edge-note.manual {
+  color: var(--manual);
+}
+
 .edge-note.bumped {
   color: var(--bumped);
 }
@@ -331,6 +404,15 @@ h1 {
   position: absolute;
   pointer-events: all;
   font-size: 11px;
+}
+
+/* Unhides the hidden edges inside a folded stack. */
+.unhide-inner {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: normal;
 }
 
 /* Panels */
@@ -387,6 +469,10 @@ h1 {
   stroke: var(--body);
   stroke-width: 1.5;
   stroke-dasharray: 8 2 2 2;
+}
+
+.legend .stack line {
+  stroke: var(--stack);
 }
 
 .legend .hidden line {

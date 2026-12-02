@@ -10,17 +10,20 @@ import {
   type Node,
   type NodeProps,
 } from "@xyflow/react";
-import { fitRoute, noteOf, roundPath, shownMembers, type Route, type ViewEdge } from "./model.ts";
+import { fitRoute, noteOf, roundPath, shownMembers, STACK, type Route, type StackView, type ViewEdge } from "./model.ts";
 import type { PRNode } from "./types.ts";
 
 // ports holds the y of each port handle, by handle ID.
 type Ports = { ports?: Record<string, number> };
 export type RepoBoxNode = Node<{ name: string } & Ports, "repo">;
 export type CardNode = Node<{ pr: PRNode } & Ports, "pr">;
+export type StackBoxNode = Node<{ stack: StackView } & Ports, "stack">;
 // extra holds the IDs of the nodes that show only for a hidden edge.
 export type DepEdge = Edge<{ edge: ViewEdge; route?: Route; extra: ReadonlySet<string> }, "dep">;
 
 export const UnhideContext = createContext<(e: ViewEdge) => void>(() => {});
+// FanContext fans a folded stack, or folds a fanned one.
+export const FanContext = createContext<(id: string) => void>(() => {});
 
 // PortHandles gives one handle for each port that ELK laid out. An edge that
 // ELK routed ends at its own port, so no two edges end at the same point.
@@ -60,6 +63,44 @@ export function RepoBox({ data }: NodeProps<RepoBoxNode>) {
   );
 }
 
+// StackBox holds the cards of a stack. Only its chevron fans and folds it.
+// Behind the top card of a folded stack it draws the edges of the cards under it.
+export function StackBox({ data: { stack, ports } }: NodeProps<StackBoxNode>) {
+  const fan = useContext(FanContext);
+  const unhide = useContext(UnhideContext);
+  const layers = stack.folded ? Math.min(2, stack.members.length - 1) : 0;
+  return (
+    <div className={`stack-box${stack.folded ? " folded" : ""}`}>
+      <div className="stack-head" style={{ height: STACK.head }}>
+        <button
+          className="fan nodrag"
+          title={stack.folded ? "Fan out the stack" : "Fold the stack"}
+          aria-expanded={!stack.folded}
+          onClick={(e) => {
+            e.stopPropagation();
+            fan(stack.id);
+          }}
+        >
+          {stack.folded ? "▸" : "▾"}
+        </button>
+        <span title="The bottom PR merges first">stack</span>
+        {stack.inner && (
+          <button className="unhide-inner nodrag" title={`Hidden in the stack: ${stack.inner.note}`} onClick={() => unhide(stack.inner!)}>
+            Unhide {stack.inner.note}
+          </button>
+        )}
+        <span className="count">{stack.head}</span>
+      </div>
+      {Array.from({ length: layers }, (_, i) => layers - i).map((k) => (
+        <div key={k} className="pile-layer" style={{ left: STACK.pad + k * STACK.layer, top: STACK.head + k * STACK.layer }} />
+      ))}
+      <Handle type="source" position={Position.Left} isConnectable={false} />
+      <Handle type="target" position={Position.Right} isConnectable={false} />
+      <PortHandles ports={ports} />
+    </div>
+  );
+}
+
 export function PRCard({ data: { pr, ports } }: NodeProps<CardNode>) {
   const ci = pr.ci?.toLowerCase();
   return (
@@ -91,6 +132,12 @@ export function PRCard({ data: { pr, ports } }: NodeProps<CardNode>) {
       </div>
       <Handle type="source" position={Position.Left} />
       <PortHandles ports={ports} />
+      {pr.stack && (
+        <>
+          <Handle id="stack-out" className="port" type="source" position={Position.Bottom} isConnectable={false} />
+          <Handle id="stack-in" className="port" type="target" position={Position.Top} isConnectable={false} />
+        </>
+      )}
     </div>
   );
 }
@@ -127,9 +174,13 @@ export function DepEdgeView(p: EdgeProps<DepEdge>) {
       {note && (
         <EdgeLabelRenderer>
           <div
-            className={`edge-note nodrag nopan${e?.bumped ? " bumped" : ""}`}
+            className={`edge-note nodrag nopan ${e?.kind ?? ""}${e?.bumped ? " bumped" : ""}`}
             style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px)` }}
-            title={e && shownMembers(e, extra).map((m) => `${m.pr}: ${m.module} ${m.version}${m.bumped ? " (bumped)" : ""}`).join("\n")}
+            title={
+              e?.under
+                ? e.under.map((u) => `${u.from} → ${u.to}`).join("\n")
+                : e && shownMembers(e, extra).map((m) => `${m.pr}: ${m.module} ${m.version}${m.bumped ? " (bumped)" : ""}`).join("\n")
+            }
           >
             {note}
           </div>

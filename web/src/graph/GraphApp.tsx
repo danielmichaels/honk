@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Controls,
   MarkerType,
+  NodeChangeset,
   Panel,
   ReactFlow,
   ReactFlowProvider,
@@ -13,13 +14,40 @@ import {
   type Node,
   type OnBeforeDelete,
   type OnNodeDrag,
+  type OnNodesChange,
 } from "@xyflow/react";
 import { layout, type Layout } from "./layout.ts";
-import { autoEdges, defaultToggles, filterGraph, inPort, outPort, type Mapping, type Scope, type Toggles, type View, type ViewEdge } from "./model.ts";
-import { DepEdgeView, PRCard, RepoBox, UnhideContext, type CardNode, type DepEdge, type RepoBoxNode } from "./parts.tsx";
+import {
+  defaultToggles,
+  filterGraph,
+  inPort,
+  outPort,
+  pileMoves,
+  pruneFanned,
+  removeEdits,
+  unhideEdits,
+  type PileStart,
+  type Mapping,
+  type Scope,
+  type Toggles,
+  type View,
+  type ViewEdge,
+} from "./model.ts";
+import {
+  DepEdgeView,
+  FanContext,
+  PRCard,
+  RepoBox,
+  StackBox,
+  UnhideContext,
+  type CardNode,
+  type DepEdge,
+  type RepoBoxNode,
+  type StackBoxNode,
+} from "./parts.tsx";
 import type { Edits, Graph, GraphEdit } from "./types.ts";
 
-const nodeTypes = { repo: RepoBox, pr: PRCard };
+const nodeTypes = { repo: RepoBox, stack: StackBox, pr: PRCard };
 const edgeTypes = { dep: DepEdgeView };
 
 const colors: Record<ViewEdge["kind"], string> = {
@@ -28,6 +56,7 @@ const colors: Record<ViewEdge["kind"], string> = {
   likely: "#1c7ed6",
   body: "#0ca678",
   manual: "#ae3ec9",
+  stack: "#f08c00",
 };
 
 const bumpedColor = "#e8590c";
@@ -38,6 +67,7 @@ const kindNames: Record<ViewEdge["kind"], string> = {
   likely: "likely",
   body: "body",
   manual: "yours",
+  stack: "stack",
 };
 
 // The legend's entries: an edge kind, or one of its styles.
@@ -49,9 +79,22 @@ const legendNames: Partial<Record<LegendKey, string>> = {
   mention: "body, mention",
 };
 
-const isPR = (id: string) => id.includes("#");
+const isStack = (id: string) => id.includes("#stack-");
+const isPR = (id: string) => id.includes("#") && !isStack(id);
 
-type GraphNode = RepoBoxNode | CardNode;
+type GraphNode = RepoBoxNode | StackBoxNode | CardNode;
+
+// The page keeps the fanned stacks in the browser, not in edges.json.
+const FANNED_KEY = "honk.graph.fanned";
+
+function loadFanned(): Set<string> {
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem(FANNED_KEY) ?? "[]");
+    return new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
 
 async function sendEdit(e: GraphEdit): Promise<Edits> {
   const res = await fetch("/api/graph/edits", {
@@ -75,11 +118,12 @@ function GraphPage() {
   const [graph, setGraph] = useState<Graph>();
   const [error, setError] = useState<string>();
   const [toggles, setToggles] = useState<Toggles>(defaultToggles);
+  const [fanned, setFanned] = useState<Set<string>>(loadFanned);
   const [laid, setLaid] = useState<{ view: View } & Layout>();
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<DepEdge>([]);
   const [connecting, setConnecting] = useState(false);
-  const { fitView } = useReactFlow();
+  const { fitView, getNode } = useReactFlow<GraphNode, DepEdge>();
   const fitted = useRef(false);
   // An edit answers with the edits after it. A poll that was under way when
   // an edit was sent or landed holds older edits, so the page drops it.
@@ -144,7 +188,28 @@ function GraphPage() {
     return ok;
   }, []);
 
-  const view = useMemo(() => graph && filterGraph(graph, toggles), [graph, toggles]);
+  const fan = useCallback((id: string) => {
+    setFanned((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(id)) next.add(id);
+      localStorage.setItem(FANNED_KEY, JSON.stringify([...next]));
+      return next;
+    });
+  }, []);
+
+  // Forget the fanned stacks that the graph no longer has. A graph without
+  // PRs may come from a bad poll, so it does not count.
+  useEffect(() => {
+    if (!graph || graph.prs.length === 0) return;
+    setFanned((prev) => {
+      const next = pruneFanned(prev, graph);
+      if (next.size === prev.size) return prev;
+      localStorage.setItem(FANNED_KEY, JSON.stringify([...next]));
+      return next;
+    });
+  }, [graph]);
+
+  const view = useMemo(() => graph && filterGraph(graph, toggles, fanned), [graph, toggles, fanned]);
 
   useEffect(() => {
     if (!view || !graph) return;
@@ -161,6 +226,7 @@ function GraphPage() {
     if (!laid) return;
     const prs = new Map(laid.view.prs.map((p) => [p.id, p]));
     const repos = new Map(laid.view.repos.map((r) => [r.id, r]));
+    const stacks = new Map(laid.view.stacks.map((s) => [s.id, s]));
     setNodes((prev) => {
       const selected = new Set(prev.filter((n) => n.selected).map((n) => n.id));
       return laid.nodes.map((l): GraphNode => {
@@ -168,11 +234,16 @@ function GraphPage() {
         if (l.parent === undefined) {
           return { ...base, type: "repo", data: { name: repos.get(l.id)?.name ?? l.id, ports: l.ports }, style: { width: l.w, height: l.h } };
         }
+        const stack = stacks.get(l.id);
+        if (stack) {
+          return { ...base, type: "stack", parentId: l.parent, extent: "parent", data: { stack, ports: l.ports }, style: { width: l.w, height: l.h } };
+        }
         return {
           ...base,
           type: "pr",
           parentId: l.parent,
-          extent: "parent",
+          // A drag of a card in a stack moves the stack, so the card has no extent.
+          ...(stacks.has(l.parent) ? {} : { extent: "parent" as const }),
           data: { pr: prs.get(l.id)!, ports: l.ports },
           style: { width: l.w, height: l.h },
         };
@@ -189,10 +260,13 @@ function GraphPage() {
   useEffect(() => {
     if (!laid) return;
     const extra = new Set(laid.view.extra);
+    // The top card of a folded stack lights the edges of the stack.
+    const ends = new Set(focus === undefined ? [] : [focus]);
+    for (const s of laid.view.stacks) if (s.folded && s.members[0] === focus) ends.add(s.id);
     setEdges((prev) => {
       const selected = new Set(prev.filter((e) => e.selected).map((e) => e.id));
       return laid.view.edges.map((e): DepEdge => {
-        const lit = focus !== undefined && (e.from === focus || e.to === focus || !!e.members?.some((m) => m.pr === focus));
+        const lit = ends.has(e.from) || ends.has(e.to) || !!e.members?.some((m) => ends.has(m.pr));
         const cls = [
           e.kind,
           e.kind === "repo" && e.bumped && "bumped",
@@ -209,10 +283,11 @@ function GraphPage() {
           source: e.from,
           target: e.to,
           ...(route ? { sourceHandle: outPort(e.id), targetHandle: inPort(e.id) } : {}),
+          ...(e.kind === "stack" ? { sourceHandle: "stack-out", targetHandle: "stack-in" } : {}),
           type: "dep",
           className: cls,
           selected: selected.has(e.id),
-          deletable: !e.hidden,
+          deletable: !e.hidden && e.kind !== "stack",
           zIndex: lit ? 1 : 0,
           markerEnd: { type: MarkerType.ArrowClosed, color: e.bumped && e.kind === "repo" ? bumpedColor : colors[e.kind], width: 16, height: 16 },
           data: { edge: e, route, extra },
@@ -221,18 +296,9 @@ function GraphPage() {
     });
   }, [laid, focus, setEdges]);
 
-  const removeEdge = useCallback(
-    (e: ViewEdge) =>
-      e.kind === "manual"
-        ? edit({ op: "delete_edge", from: e.from, to: e.to })
-        : edit(...autoEdges(e).map((a): GraphEdit => ({ op: "hide_edge", ...a }))),
-    [edit],
-  );
+  const removeEdge = useCallback((e: ViewEdge) => edit(...removeEdits(e)), [edit]);
 
-  const unhide = useCallback(
-    (e: ViewEdge) => edit(...autoEdges(e).map((a): GraphEdit => ({ op: "unhide_edge", ...a }))),
-    [edit],
-  );
+  const unhide = useCallback((e: ViewEdge) => edit(...unhideEdits(e)), [edit]);
 
   // The page changes edges only through the server, so React Flow removes nothing itself.
   const onBeforeDelete: OnBeforeDelete<GraphNode, DepEdge> = useCallback(
@@ -244,7 +310,8 @@ function GraphPage() {
   );
 
   const isValidConnection = useCallback(
-    (c: Connection | Edge) => c.source !== c.target && isPR(c.source) === isPR(c.target),
+    (c: Connection | Edge) =>
+      c.source !== c.target && !isStack(c.source) && !isStack(c.target) && isPR(c.source) === isPR(c.target),
     [],
   );
 
@@ -253,15 +320,49 @@ function GraphPage() {
     [edit],
   );
 
+  // A drag of a card in a stack moves the stack. React Flow moves the card
+  // by the pointer from where the drag started, so the stack moves by as much.
+  const pileDrag = useRef<PileStart>({ cards: new Map(), stacks: new Map() });
+
+  const onNodeDragStart: OnNodeDrag<GraphNode> = useCallback(
+    (_, __, dragged) => {
+      const start: PileStart = { cards: new Map(), stacks: new Map() };
+      for (const n of dragged) {
+        const s = n.type === "pr" && n.parentId && isStack(n.parentId) ? getNode(n.parentId) : undefined;
+        if (!s) continue;
+        start.cards.set(n.id, { stack: s.id, at: n.position });
+        start.stacks.set(s.id, s.position);
+      }
+      pileDrag.current = start;
+    },
+    [getNode],
+  );
+
+  const onNodesChangeAll: OnNodesChange<GraphNode> = useCallback(
+    (changes) => {
+      const all = changes.toArray();
+      const moves = all.filter((c) => c.type === "position");
+      if (pileDrag.current.cards.size === 0 || moves.length === 0) return onNodesChange(changes);
+      const dragging = moves.some((c) => c.dragging);
+      const piles = pileMoves(pileDrag.current, moves).map((m) => ({ type: "position" as const, ...m, dragging }));
+      onNodesChange(new NodeChangeset([...all.filter((c) => c.type !== "position"), ...piles]));
+    },
+    [onNodesChange],
+  );
+
   const onNodeDragStop: OnNodeDrag<GraphNode> = useCallback(
     async (_, __, moved) => {
+      const start = pileDrag.current;
+      pileDrag.current = { cards: new Map(), stacks: new Map() };
+      const ids = pileMoves(start, moved.map((n) => ({ id: n.id }))).map((m) => m.id);
+      const nodes = ids.map((id) => getNode(id)).filter((n) => n !== undefined);
       const ok = await edit(
-        ...moved.map((n): GraphEdit => ({ op: "move", id: n.id, parent: n.parentId ?? "", x: n.position.x, y: n.position.y })),
+        ...nodes.map((n): GraphEdit => ({ op: "move", id: n.id, parent: n.parentId ?? "", x: n.position.x, y: n.position.y })),
       );
       // A new layout object makes the nodes go back to their laid places.
       if (!ok) setLaid((l) => l && { ...l });
     },
-    [edit],
+    [edit, getNode],
   );
 
   const resetLayout = useCallback(async () => {
@@ -334,6 +435,7 @@ function GraphPage() {
       {error && <p className="error">{error}</p>}
       {!graph && !error && <p className="none">Checking GitHub…</p>}
       {graph && (
+        <FanContext.Provider value={fan}>
         <UnhideContext.Provider value={unhide}>
           <div className={`canvas${connecting ? " connecting" : ""}`}>
             <ReactFlow
@@ -341,13 +443,14 @@ function GraphPage() {
               edges={edges}
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
-              onNodesChange={onNodesChange}
+              onNodesChange={onNodesChangeAll}
               onEdgesChange={onEdgesChange}
               onBeforeDelete={onBeforeDelete}
               onConnect={onConnect}
               onConnectStart={() => setConnecting(true)}
               onConnectEnd={() => setConnecting(false)}
               isValidConnection={isValidConnection}
+              onNodeDragStart={onNodeDragStart}
               onNodeDragStop={onNodeDragStop}
               onNodeDoubleClick={(_, n) => n.type === "pr" && window.open(n.data.pr.url, "_blank", "noreferrer")}
               deleteKeyCode={["Backspace", "Delete"]}
@@ -357,7 +460,18 @@ function GraphPage() {
             >
               <Controls position="bottom-right" showInteractive={false} />
               <Panel position="bottom-left" className="legend">
-                {(["repo", "bumped", "exact", "likely", "body", ...(toggles.mentions ? ["mention" as const] : []), "manual"] as const).map(
+                {(
+                  [
+                    "repo",
+                    "bumped",
+                    "exact",
+                    "likely",
+                    "body",
+                    ...(toggles.mentions ? ["mention" as const] : []),
+                    "manual",
+                    ...(laid?.view.stacks.some((s) => !s.folded) ? ["stack" as const] : []),
+                  ] as const
+                ).map(
                   (k: LegendKey) => (
                     <span key={k} className={k}>
                       <svg width="28" height="8">
@@ -383,6 +497,11 @@ function GraphPage() {
                     {selectedEdge.from} → {selectedEdge.to}
                   </div>
                   {selectedEdge.quote && <blockquote className="quote">{selectedEdge.quote}</blockquote>}
+                  {selectedEdge.under?.map((u) => (
+                    <div key={u.id} className="muted">
+                      {u.from} → {u.to}
+                    </div>
+                  ))}
                   {selectedEdge.members ? (
                     selectedEdge.members.map((m) => (
                       <div key={m.pr} className="muted">
@@ -398,7 +517,7 @@ function GraphPage() {
                       </div>
                     )
                   )}
-                  {selectedEdge.hidden ? (
+                  {selectedEdge.kind === "stack" ? null : selectedEdge.hidden ? (
                     <button onClick={() => unhide(selectedEdge)}>Unhide</button>
                   ) : (
                     <button onClick={() => removeEdge(selectedEdge)}>
@@ -417,6 +536,7 @@ function GraphPage() {
             </ReactFlow>
           </div>
         </UnhideContext.Provider>
+        </FanContext.Provider>
       )}
     </div>
   );
