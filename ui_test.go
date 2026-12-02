@@ -477,3 +477,15 @@ func TestTrayGraphInputWhileDepsRun(t *testing.T) {
 		t.Error("no edges after the dependency run")
 	}
 }
+
+// Two modules of one repo give one edge, bumped when either module is.
+func TestGraphBumped(t *testing.T) {
+	in := graphFixture()
+	in.Deps.Edges[1].Bumped = true
+	g := buildGraph(in)
+	for _, e := range g.Edges {
+		if want := e.Kind == EdgeRepo; e.Bumped != want {
+			t.Errorf("edge %+v: bumped %v, want %v", e, e.Bumped, want)
+		}
+	}
+}

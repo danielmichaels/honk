@@ -15,7 +15,7 @@ import {
   type OnNodeDrag,
 } from "@xyflow/react";
 import { layout } from "./layout.ts";
-import { defaultToggles, filterGraph, type Laid, type Mapping, type Scope, type Toggles, type View, type ViewEdge } from "./model.ts";
+import { autoEdges, defaultToggles, filterGraph, type Laid, type Mapping, type Scope, type Toggles, type View, type ViewEdge } from "./model.ts";
 import { DepEdgeView, PRCard, RepoBox, UnhideContext, type CardNode, type DepEdge, type RepoBoxNode } from "./parts.tsx";
 import type { Edits, Graph, GraphEdit } from "./types.ts";
 
@@ -28,6 +28,8 @@ const colors: Record<ViewEdge["kind"], string> = {
   likely: "#1c7ed6",
   manual: "#ae3ec9",
 };
+
+const bumpedColor = "#e8590c";
 
 const kindNames: Record<ViewEdge["kind"], string> = {
   repo: "repo",
@@ -178,8 +180,10 @@ function GraphPage() {
     setEdges((prev) => {
       const selected = new Set(prev.filter((e) => e.selected).map((e) => e.id));
       return laid.view.edges.map((e): DepEdge => {
-        const lit = focus !== undefined && (e.from === focus || e.to === focus);
-        const cls = [e.kind, e.hidden && "hidden", lit && "lit", focus && !lit && "dim"].filter(Boolean).join(" ");
+        const lit = focus !== undefined && (e.from === focus || e.to === focus || !!e.members?.some((m) => m.pr === focus));
+        const cls = [e.kind, e.kind === "repo" && e.bumped && "bumped", e.hidden && "hidden", lit && "lit", focus && !lit && "dim"]
+          .filter(Boolean)
+          .join(" ");
         return {
           id: e.id,
           source: e.from,
@@ -189,7 +193,7 @@ function GraphPage() {
           selected: selected.has(e.id),
           deletable: !e.hidden,
           zIndex: lit ? 1 : 0,
-          markerEnd: { type: MarkerType.ArrowClosed, color: colors[e.kind], width: 16, height: 16 },
+          markerEnd: { type: MarkerType.ArrowClosed, color: e.bumped && e.kind === "repo" ? bumpedColor : colors[e.kind], width: 16, height: 16 },
           data: { edge: e },
         };
       });
@@ -200,12 +204,12 @@ function GraphPage() {
     (e: ViewEdge) =>
       e.kind === "manual"
         ? edit({ op: "delete_edge", from: e.from, to: e.to })
-        : edit({ op: "hide_edge", from: e.from, to: e.to, kind: e.kind }),
+        : edit(...autoEdges(e).map((a): GraphEdit => ({ op: "hide_edge", ...a }))),
     [edit],
   );
 
   const unhide = useCallback(
-    (e: ViewEdge) => e.kind !== "manual" && edit({ op: "unhide_edge", from: e.from, to: e.to, kind: e.kind }),
+    (e: ViewEdge) => edit(...autoEdges(e).map((a): GraphEdit => ({ op: "unhide_edge", ...a }))),
     [edit],
   );
 
@@ -260,6 +264,7 @@ function GraphPage() {
           <label>
             Show
             <select value={toggles.scope} onChange={(e) => setToggles({ ...toggles, scope: e.target.value as Scope })}>
+              <option value="linked">PRs linked to other PRs</option>
               <option value="mine">Your PRs</option>
               <option value="reach">Your PRs and what they reach</option>
               <option value="all">All PRs honk lists</option>
@@ -323,12 +328,12 @@ function GraphPage() {
             >
               <Controls position="bottom-right" showInteractive={false} />
               <Panel position="bottom-left" className="legend">
-                {(["repo", "exact", "likely", "manual"] as const).map((k) => (
+                {(["repo", "bumped", "exact", "likely", "manual"] as const).map((k) => (
                   <span key={k} className={k}>
                     <svg width="28" height="8">
                       <line x1="0" y1="4" x2="28" y2="4" />
                     </svg>
-                    {kindNames[k]}
+                    {k === "bumped" ? "repo, bumped" : kindNames[k]}
                   </span>
                 ))}
                 {toggles.showHidden && (
@@ -345,10 +350,20 @@ function GraphPage() {
                   <div>
                     {kindNames[selectedEdge.kind]} edge: {selectedEdge.from} → {selectedEdge.to}
                   </div>
-                  {selectedEdge.module && (
-                    <div className="muted">
-                      {selectedEdge.module} {selectedEdge.version}
-                    </div>
+                  {selectedEdge.members ? (
+                    selectedEdge.members.map((m) => (
+                      <div key={m.pr} className="muted">
+                        {m.pr}: {m.module} {m.version}
+                        {m.bumped && " (bumped)"}
+                      </div>
+                    ))
+                  ) : (
+                    selectedEdge.module && (
+                      <div className="muted">
+                        {selectedEdge.module} {selectedEdge.version}
+                        {selectedEdge.bumped && " (bumped)"}
+                      </div>
+                    )
                   )}
                   {selectedEdge.hidden ? (
                     <button onClick={() => unhide(selectedEdge)}>Unhide</button>

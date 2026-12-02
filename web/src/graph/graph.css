@@ -6,6 +6,7 @@
   --repo: #868e96;
   --exact: #1c7ed6;
   --manual: #ae3ec9;
+  --bumped: #e8590c;
 }
 
 body {
@@ -250,6 +251,10 @@ h1 {
   stroke-dasharray: 6 4;
 }
 
+.react-flow__edge.repo.bumped .react-flow__edge-path {
+  stroke: var(--bumped);
+}
+
 .react-flow__edge.manual .react-flow__edge-path {
   stroke: var(--manual);
 }
@@ -270,6 +275,21 @@ h1 {
 .react-flow__edge.lit .react-flow__edge-path,
 .react-flow__edge.selected .react-flow__edge-path {
   stroke-width: 3;
+}
+
+.edge-note {
+  position: absolute;
+  pointer-events: all;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: Canvas;
+  color: var(--repo);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.edge-note.bumped {
+  color: var(--bumped);
 }
 
 .unhide {
@@ -303,6 +323,11 @@ h1 {
 
 .legend .repo line {
   stroke: var(--repo);
+  stroke-width: 3;
+}
+
+.legend .bumped line {
+  stroke: var(--bumped);
   stroke-width: 3;
 }
 

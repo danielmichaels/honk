@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout } from "./layout.ts";
-import { elkGraph, filterGraph, HEADER, PAD, type Toggles } from "./model.ts";
+import { autoEdges, defaultToggles, elkGraph, filterGraph, HEADER, PAD, type Toggles } from "./model.ts";
 import type { Graph, PRNode } from "./types.ts";
 
 const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
@@ -42,7 +42,7 @@ const t = (over: Partial<Toggles>): Toggles => ({ scope: "all", mapping: "likely
 
 test("mapping picks the edge kinds, and exact wins over likely", () => {
   const g = fixture();
-  assert.deepEqual(ids(filterGraph(g, t({ mapping: "repo" }))), ["repo:nex/lib->nex/app#7"]);
+  assert.deepEqual(ids(filterGraph(g, t({ mapping: "repo" }))), ["repo:nex/lib->nex/app"]);
   assert.deepEqual(ids(filterGraph(g, t({ mapping: "exact" }))), [
     "exact:nex/lib#3->nex/app#7",
     "exact:nex/lib#4->nex/app#7",
@@ -53,7 +53,7 @@ test("mapping picks the edge kinds, and exact wins over likely", () => {
   ]);
   g.edges = g.edges.filter((e) => e.kind !== "exact");
   assert.deepEqual(ids(filterGraph(g, t({ mapping: "likely" }))), ["likely:nex/lib#3->nex/app#7"]);
-  assert.deepEqual(ids(filterGraph(g, t({ mapping: "exact" }))), ["repo:nex/lib->nex/app#7"]);
+  assert.deepEqual(ids(filterGraph(g, t({ mapping: "exact" }))), ["repo:nex/lib->nex/app"]);
 });
 
 test("scope picks the PRs", () => {
@@ -74,7 +74,7 @@ test("a repo edge shows when no PR edge stands for it", () => {
     { from: "nex/lib#3", to: "nex/app#7", kind: "exact" },
     { from: "nex/lib#4", to: "nex/app#7", kind: "exact" },
   ];
-  assert.deepEqual(ids(filterGraph(g, t({}))), ["repo:nex/lib->nex/app#7"]);
+  assert.deepEqual(ids(filterGraph(g, t({}))), ["repo:nex/lib->nex/app"]);
   const v = filterGraph(g, t({ showHidden: true }));
   assert.deepEqual(
     v.edges.filter((e) => e.hidden).map((e) => e.id).sort(),
@@ -89,7 +89,7 @@ test("scope mine keeps the repo box of a repo edge", () => {
   g.edges = g.edges.filter((e) => e.kind === "repo");
   const v = filterGraph(g, t({ scope: "mine" }));
   assert.deepEqual(v.repos.map((r) => r.id), ["nex/app", "nex/lib"]);
-  assert.deepEqual(ids(v), ["repo:nex/lib->nex/app#7"]);
+  assert.deepEqual(ids(v), ["repo:nex/lib->nex/app"]);
 });
 
 test("manual edges join PRs to PRs and repos to repos", () => {
@@ -177,5 +177,139 @@ test("a repo box with no shown PR stays for its repo edge", () => {
   g.edges = g.edges.filter((e) => e.kind === "repo");
   const v = filterGraph(g, t({}));
   assert.deepEqual(v.repos.map((r) => r.id), ["nex/app", "nex/lib", "nex/svc"]);
-  assert.deepEqual(ids(v), ["repo:nex/lib->nex/app#7"]);
+  assert.deepEqual(ids(v), ["repo:nex/lib->nex/app"]);
+});
+
+test("the default shows PRs linked to PRs, with exact and likely edges", () => {
+  assert.deepEqual(defaultToggles, { scope: "linked", mapping: "likely", showHidden: false, showIdle: false });
+});
+
+// The live case: CE/nex#227 bumps example-org/engine, where your PR nex#529 is
+// open. nex#227 also pins catalog, and bumps runner.podman, whose change has merged.
+function linkedFixture(): Graph {
+  const mod = (m: string) => ({ module: `github.com/${m}`, version: "v0.0.0-x" });
+  return {
+    me: "me",
+    repos: ["ce/nex", "sio/nex", "ce/catalog", "sio/podman", "ce/exo", "sio/ui"].map((id) => ({ id, name: id })),
+    stacks: [],
+    prs: [pr("ce/nex", 227, "mine"), pr("sio/nex", 529, "mine"), pr("ce/exo", 84, "mine"), pr("ce/nex", 226, "snapshot")],
+    edges: [
+      { from: "sio/nex", to: "ce/nex#227", kind: "repo", bumped: true, ...mod("sio/nex") },
+      { from: "sio/nex#529", to: "ce/nex#227", kind: "likely", bumped: true, ...mod("sio/nex") },
+      { from: "ce/catalog", to: "ce/nex#227", kind: "repo", ...mod("ce/catalog") },
+      { from: "sio/podman", to: "ce/nex#227", kind: "repo", bumped: true, ...mod("sio/podman") },
+      { from: "sio/ui", to: "ce/exo#84", kind: "repo", ...mod("sio/ui") },
+      { from: "sio/podman", to: "ce/nex#226", kind: "repo", ...mod("sio/podman") },
+    ],
+    edits: { manual: [], hidden: [], places: {} },
+  };
+}
+
+test("scope linked shows PR edges, and bumped repo edges box to box", () => {
+  const g = linkedFixture();
+  const v = filterGraph(g, defaultToggles);
+  assert.deepEqual(v.prs.map((p) => p.id), ["ce/nex#227", "sio/nex#529"]);
+  assert.deepEqual(v.repos.map((r) => r.id), ["ce/nex", "sio/nex", "sio/podman"]);
+  assert.deepEqual(ids(v), ["likely:sio/nex#529->ce/nex#227", "repo:sio/podman->ce/nex"]);
+  assert.equal(v.edges.find((e) => e.kind === "repo")!.bumped, true);
+
+  // With likely off, the bump of sio/nex shows as a repo edge.
+  const exact = filterGraph(g, { ...defaultToggles, mapping: "exact" });
+  assert.deepEqual(exact.prs.map((p) => p.id), ["ce/nex#227"]);
+  assert.deepEqual(ids(exact), ["repo:sio/nex->ce/nex", "repo:sio/podman->ce/nex"]);
+
+  // A repo edge that is not bumped shows only between boxes that show.
+  g.prs.push(pr("ce/catalog", 5, "snapshot"));
+  g.edges.push({ from: "ce/catalog#5", to: "sio/nex#529", kind: "exact", module: "m", version: "v" });
+  assert.ok(ids(filterGraph(g, defaultToggles)).includes("repo:ce/catalog->ce/nex"));
+});
+
+test("repo edges to PRs in one box make one edge, and hide as one", () => {
+  const g = linkedFixture();
+  g.prs[3].scope = "mine";
+  const v = filterGraph(g, t({ scope: "mine" }));
+  const podman = v.edges.find((e) => e.id === "repo:sio/podman->ce/nex")!;
+  assert.deepEqual(podman.members?.map((m) => m.pr), ["ce/nex#227", "ce/nex#226"]);
+  assert.equal(podman.bumped, true);
+  assert.equal(v.edges.filter((e) => e.from === "sio/podman").length, 1);
+  assert.deepEqual(autoEdges(podman), [
+    { from: "sio/podman", to: "ce/nex#227", kind: "repo" },
+    { from: "sio/podman", to: "ce/nex#226", kind: "repo" },
+  ]);
+
+  // A hidden member leaves the edge, and shows on its own edge with Show hidden.
+  g.edits.hidden = [{ from: "sio/podman", to: "ce/nex#226", kind: "repo" }];
+  const after = filterGraph(g, t({ scope: "mine", showHidden: true }));
+  const split = after.edges.filter((e) => e.from === "sio/podman");
+  assert.deepEqual(
+    split.map((e) => [e.id, e.hidden, e.members?.map((m) => m.pr)]),
+    [
+      ["repo:sio/podman->ce/nex", false, ["ce/nex#227"]],
+      ["repo:sio/podman->ce/nex:hidden", true, ["ce/nex#226"]],
+    ],
+  );
+  assert.equal(elkGraph(after).edges?.filter((e) => e.id.startsWith("repo:sio/podman")).length, 1);
+});
+
+test("a shown PR edge stands for the repo edge of its member", () => {
+  const g = linkedFixture();
+  const v = filterGraph(g, t({ scope: "mine" }));
+  assert.ok(!ids(v).includes("repo:sio/nex->ce/nex"));
+  assert.ok(ids(v).includes("likely:sio/nex#529->ce/nex#227"));
+});
+
+test("Show hidden in scope linked brings back the PRs of hidden edges", () => {
+  const g = linkedFixture();
+  g.edits.hidden = [
+    { from: "sio/nex#529", to: "ce/nex#227", kind: "likely" },
+    { from: "sio/nex", to: "ce/nex#227", kind: "repo" },
+    { from: "sio/podman", to: "ce/nex#227", kind: "repo" },
+  ];
+  const off = filterGraph(g, defaultToggles);
+  assert.deepEqual(off.prs.map((p) => p.id), []);
+  assert.deepEqual(ids(off), []);
+
+  const on = filterGraph(g, { ...defaultToggles, showHidden: true });
+  assert.deepEqual(on.prs.map((p) => p.id), ["ce/nex#227", "sio/nex#529"]);
+  assert.deepEqual(on.extra.sort(), ["ce/nex", "ce/nex#227", "sio/nex", "sio/nex#529", "sio/podman"]);
+  assert.deepEqual(ids(on), [
+    "likely:sio/nex#529->ce/nex#227",
+    "repo:sio/nex->ce/nex:hidden",
+    "repo:sio/podman->ce/nex:hidden",
+  ]);
+  assert.ok(on.edges.every((e) => e.hidden));
+});
+
+test("the linked view does not depend on the order of the edges", () => {
+  const g = linkedFixture();
+  g.edits.hidden = [{ from: "sio/nex#529", to: "ce/nex#227", kind: "likely" }];
+  g.edges.push({ from: "sio/ui", to: "ce/nex#227", kind: "repo", module: "m", version: "v" });
+  for (const showHidden of [false, true]) {
+    const a = filterGraph(g, { ...defaultToggles, showHidden });
+    const b = filterGraph({ ...g, edges: [...g.edges].reverse() }, { ...defaultToggles, showHidden });
+    assert.deepEqual(a.repos.map((r) => r.id).sort(), b.repos.map((r) => r.id).sort());
+    assert.deepEqual(a.prs, b.prs);
+    assert.deepEqual(ids(a), ids(b));
+    assert.deepEqual(a.extra.sort(), b.extra.sort());
+  }
+});
+
+test("Show hidden does not move the nodes that show without it", async () => {
+  const g = linkedFixture();
+  g.prs.push(pr("sio/nex", 530, "mine"), pr("ce/exo", 90, "snapshot"));
+  g.edges.push(
+    { from: "sio/nex#530", to: "ce/nex#227", kind: "likely", module: "m", version: "v" },
+    { from: "sio/nex#530", to: "ce/exo#90", kind: "exact", module: "m", version: "v" },
+  );
+  g.edits.hidden = [{ from: "sio/nex#530", to: "ce/exo#90", kind: "exact" }];
+  const off = await layout(filterGraph(g, defaultToggles), {});
+  const onView = filterGraph(g, { ...defaultToggles, showHidden: true });
+  assert.deepEqual(onView.extra, ["ce/exo#90", "ce/exo"]);
+  const on = new Map((await layout(onView, {})).map((n) => [n.id, n]));
+  for (const n of off) {
+    const m = on.get(n.id)!;
+    assert.deepEqual([m.x, m.y], [n.x, n.y], n.id);
+  }
+  const top = Math.max(...off.filter((n) => !n.parent).map((n) => n.y + n.h));
+  assert.ok(on.get("ce/exo")!.y > top, "a box for a hidden edge goes below the others");
 });

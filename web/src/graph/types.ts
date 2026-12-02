@@ -24,7 +24,14 @@ export type PRNode = {
   updated_at?: string;
 };
 
-export type AutoEdge = { from: string; to: string; kind: EdgeKind; module: string; version: string };
+export type AutoEdge = {
+  from: string;
+  to: string;
+  kind: EdgeKind;
+  module: string;
+  version: string;
+  bumped?: boolean; // the dependent PR adds the module or moves its version up
+};
 
 export type ManualEdge = { from: string; to: string };
 

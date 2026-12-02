@@ -27,11 +27,13 @@ type PR struct {
 	Repo           string // owner/name
 	Author         string
 	IsDraft        bool
+	CreatedAt      time.Time
 	UpdatedAt      time.Time
 	ReviewDecision string // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, or "" when reviews are optional
 	Mergeable      string // MERGEABLE, CONFLICTING, UNKNOWN
 	CI             string // SUCCESS, FAILURE, ERROR, PENDING, EXPECTED, or "" when there is no CI
 	HeadOID        string
+	BaseOID        string // the tip of the base branch
 	RequestedUsers []string
 	RequestedTeams []string
 	Reviews        []Review // the latest review from each reviewer
@@ -162,7 +164,7 @@ func NewClient(token string) *Client {
 
 const prFields = `
 fragment pr on PullRequest {
-  url title number isDraft updatedAt reviewDecision mergeable headRefOid
+  url title number isDraft createdAt updatedAt reviewDecision mergeable headRefOid baseRefOid
   repository { nameWithOwner }
   author { login }
   reviewRequests(first: 25) {
@@ -189,10 +191,12 @@ type gqlPR struct {
 	Title          string    `json:"title"`
 	Number         int       `json:"number"`
 	IsDraft        bool      `json:"isDraft"`
+	CreatedAt      time.Time `json:"createdAt"`
 	UpdatedAt      time.Time `json:"updatedAt"`
 	ReviewDecision string    `json:"reviewDecision"`
 	Mergeable      string    `json:"mergeable"`
 	HeadRefOid     string    `json:"headRefOid"`
+	BaseRefOid     string    `json:"baseRefOid"`
 	Repository     struct {
 		NameWithOwner string `json:"nameWithOwner"`
 	} `json:"repository"`
@@ -245,10 +249,12 @@ func (g gqlPR) toPR() PR {
 		Number:         g.Number,
 		Repo:           g.Repository.NameWithOwner,
 		IsDraft:        g.IsDraft,
+		CreatedAt:      g.CreatedAt,
 		UpdatedAt:      g.UpdatedAt,
 		ReviewDecision: g.ReviewDecision,
 		Mergeable:      g.Mergeable,
 		HeadOID:        g.HeadRefOid,
+		BaseOID:        g.BaseRefOid,
 	}
 	if g.Author != nil {
 		p.Author = g.Author.Login

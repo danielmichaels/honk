@@ -65,13 +65,31 @@ export function PRCard({ data: { pr } }: NodeProps<CardNode>) {
   );
 }
 
+// edgeNote is the label of a repo edge: whether it is bumped, and how many PRs it stands for.
+function edgeNote(e: ViewEdge): string {
+  const n = e.members?.length ?? 0;
+  return [e.bumped && "bumped", n > 1 && `${n} PRs`].filter(Boolean).join(" · ");
+}
+
 export function DepEdgeView(p: EdgeProps<DepEdge>) {
   const [path, x, y] = getBezierPath(p);
   const unhide = useContext(UnhideContext);
   const e = p.data?.edge;
+  const note = e && !e.hidden ? edgeNote(e) : "";
   return (
     <>
       <BaseEdge path={path} markerEnd={p.markerEnd} interactionWidth={14} />
+      {note && (
+        <EdgeLabelRenderer>
+          <div
+            className={`edge-note nodrag nopan${e?.bumped ? " bumped" : ""}`}
+            style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px)` }}
+            title={e?.members?.map((m) => `${m.pr}: ${m.module} ${m.version}`).join("\n")}
+          >
+            {note}
+          </div>
+        </EdgeLabelRenderer>
+      )}
       {e?.hidden && (
         <EdgeLabelRenderer>
           <button

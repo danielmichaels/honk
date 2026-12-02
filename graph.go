@@ -93,6 +93,7 @@ type AutoEdge struct {
 	Kind    EdgeKind `json:"kind"`
 	Module  string   `json:"module"`
 	Version string   `json:"version"`
+	Bumped  bool     `json:"bumped,omitempty"` // the dependent PR adds the module or moves its version up
 }
 
 func repoID(repo string) string { return strings.ToLower(repo) }
@@ -207,7 +208,7 @@ func buildGraph(in graphInput) Graph {
 		return id, true
 	}
 
-	seen := map[AutoEdge]bool{}
+	seen := map[AutoEdge]int{} // edge → index in g.Edges
 	for _, e := range in.Deps.Edges {
 		// The edges come from the last dependency run, which can be older
 		// than the snapshot. Drop an edge to a PR that the snapshot lost.
@@ -225,11 +226,15 @@ func buildGraph(in graphInput) Graph {
 			continue
 		}
 		k := AutoEdge{From: from, To: to, Kind: e.Kind}
-		if from == to || seen[k] {
+		if from == to {
 			continue
 		}
-		seen[k] = true
-		g.Edges = append(g.Edges, AutoEdge{From: from, To: to, Kind: e.Kind, Module: e.Module, Version: e.Version})
+		if i, ok := seen[k]; ok {
+			g.Edges[i].Bumped = g.Edges[i].Bumped || e.Bumped
+			continue
+		}
+		seen[k] = len(g.Edges)
+		g.Edges = append(g.Edges, AutoEdge{From: from, To: to, Kind: e.Kind, Module: e.Module, Version: e.Version, Bumped: e.Bumped})
 	}
 
 	for _, r := range repos {

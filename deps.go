@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 )
 
 // The dependency reader finds PRs that wait on other PRs. A PR's go.mod pins
@@ -29,6 +30,9 @@ type Dep struct {
 	Version string `json:"version"`
 	SHA     string `json:"sha,omitempty"`  // the commit of a pseudo-version; empty for a tag
 	Repo    string `json:"repo,omitempty"` // owner/name; set by Graph, empty when honk cannot map the module to a repo
+	// Indirect marks a dep of a dep. It makes no edge, but it counts at the
+	// base, so a dep that turns direct at the same version is not a bump.
+	Indirect bool `json:"indirect,omitempty"`
 }
 
 // Manifest is what a parser gets from one manifest file.
@@ -62,7 +66,7 @@ func (goModParser) Parse(data []byte) (Manifest, error) {
 		if rep := findReplace(f.Replace, v); rep != nil && rep.New.Version != "" {
 			v = rep.New
 		}
-		m.Deps = append(m.Deps, Dep{Module: v.Path, Version: v.Version, SHA: pinSHA(v.Version)})
+		m.Deps = append(m.Deps, Dep{Module: v.Path, Version: v.Version, SHA: pinSHA(v.Version), Indirect: r.Indirect})
 	}
 	return m, nil
 }
@@ -154,6 +158,7 @@ type DepEdge struct {
 	FromPR   string   `json:"from_pr,omitempty"` // a PR URL; empty for a repo edge
 	ToRepo   string   `json:"to_repo"`
 	ToPR     string   `json:"to_pr"`
+	Bumped   bool     `json:"bumped,omitempty"` // the dependent PR adds the module or moves its version up
 }
 
 // DepGraph is what the reader knows after its last run.
@@ -197,7 +202,14 @@ type pullRef struct {
 	Open   bool
 }
 
-// fileResult is one file at the head of one PR.
+// fileAt is a commit of a repo to read a file at.
+type fileAt struct {
+	Repo string
+	OID  string
+	PR   string // the URL of the PR that the commit is the head or base of, for logs
+}
+
+// fileResult is one file at one commit.
 type fileResult struct {
 	Text    string
 	Missing bool
@@ -206,14 +218,33 @@ type fileResult struct {
 
 // depFetcher is the part of GitHub that the reader uses. Tests use a fake.
 type depFetcher interface {
-	// readFiles reads the file at path at the head of each PR. The result maps
-	// a head SHA to the file. After an error, the result still holds the PRs
-	// that it could read, and a PR that is not in it failed.
-	readFiles(ctx context.Context, path string, prs []PR) (map[string]fileResult, error)
+	// readFiles reads the file at path at each commit. The result maps an OID
+	// to the file. After an error, the result still holds the commits that it
+	// could read, and a commit that is not in it failed.
+	readFiles(ctx context.Context, path string, at []fileAt) (map[string]fileResult, error)
 	// commitPulls lists the PRs that hold a commit, open and closed.
 	commitPulls(ctx context.Context, repo, sha string) ([]pullRef, error)
 	// pullCards gets the card fields of PRs.
 	pullCards(ctx context.Context, refs []pullRef) ([]PR, error)
+	// prFiles lists the files that each PR changes. The result maps a head
+	// SHA to the list. A PR that is not in it failed.
+	prFiles(ctx context.Context, prs []PR) (map[string]fileList, error)
+}
+
+// fileList is the files that a PR changes.
+type fileList struct {
+	Paths     []string
+	Truncated bool // GitHub gave only the first page
+}
+
+// touches reports whether the PR changes a file in dir, a folder such as
+// "go/cp-shared/". Every file is in the root folder "". A truncated list
+// can hold a file in any folder.
+func (l fileList) touches(dir string) bool {
+	if dir == "" || l.Truncated {
+		return true
+	}
+	return slices.ContainsFunc(l.Paths, func(p string) bool { return strings.HasPrefix(p, dir) })
 }
 
 // depRetry is how long honk keeps the PRs that hold a commit, and how long it
@@ -231,6 +262,12 @@ type pullsEntry struct {
 	expires time.Time
 }
 
+type filesEntry struct {
+	fileList
+	failed  bool
+	retryAt time.Time
+}
+
 // DepReader reads the manifests of PRs and keeps the dependencies it finds.
 // The reader keeps every dependency. The org filter applies when the graph is served.
 type DepReader struct {
@@ -239,9 +276,10 @@ type DepReader struct {
 	running atomic.Bool
 
 	mu        sync.Mutex
-	manifests map[string]manifestEntry // head SHA + ":" + file name
+	manifests map[string]manifestEntry // commit OID + ":" + file name, for the head and the base of each PR
 	modRepos  map[string]string        // lower-case module path → repo, from the module line of each manifest
 	pulls     map[string]pullsEntry    // lower-case repo + "@" + SHA
+	files     map[string]filesEntry    // head SHA of one of your PRs in a dependency repo
 	prs       []PR                     // the PRs of the last snapshot
 	reached   map[string]PR
 	edges     []DepEdge
@@ -255,13 +293,15 @@ func NewDepReader() *DepReader {
 		manifests: map[string]manifestEntry{},
 		modRepos:  map[string]string{},
 		pulls:     map[string]pullsEntry{},
+		files:     map[string]filesEntry{},
 		reached:   map[string]PR{},
 		warned:    map[string]bool{},
 	}
 }
 
-// Run reads the manifests of the PRs in snap that it did not read yet, and
-// reads again a manifest whose call failed more than depRetry ago. It looks
+// Run reads the manifests at the head and the base of the PRs in snap that it
+// did not read yet, and reads again a manifest whose call failed more than
+// depRetry ago. It lists the files that your PRs in dependency repos change. It looks
 // up the PRs that hold a pinned commit only for repos whose owner is one of
 // orgs, and only when the cached answer is older than depRetry. Then it builds
 // the edges again from the cache, and gets the cards of the reached PRs. A
@@ -275,11 +315,13 @@ func (r *DepReader) Run(ctx context.Context, f depFetcher, snap *Snapshot, orgs 
 	prs := snapshotPRs(snap)
 	r.readManifests(ctx, f, prs)
 	r.readPulls(ctx, f, prs, orgs)
+	r.readFileLists(ctx, f, prs, snap.Mine, orgs)
 
 	r.mu.Lock()
 	r.prs = prs
 	r.edges = r.buildEdges(prs, snap.Mine)
 	missing := r.missingCards(prs)
+	r.prune(prs, snap.Mine)
 	r.mu.Unlock()
 
 	r.readCards(ctx, f, missing)
@@ -300,6 +342,48 @@ func snapshotPRs(snap *Snapshot) []PR {
 	return out
 }
 
+// prune drops the cache entries that no PR of the snapshot uses, and their
+// log-once marks. A PR that comes back is read again. Its caller holds r.mu.
+func (r *DepReader) prune(prs, mine []PR) {
+	used := map[string]bool{"files": true}
+	depRepos := map[string]bool{}
+	for _, p := range prs {
+		for _, parser := range r.parsers {
+			used[manifestKey(p.HeadOID, parser.File())] = true
+			used[manifestKey(p.BaseOID, parser.File())] = true
+		}
+		for _, pn := range r.pins(p) {
+			used[pullsKey(pn.repo, pn.SHA)] = true
+			depRepos[strings.ToLower(pn.repo)] = true
+		}
+	}
+	for _, m := range mine {
+		if depRepos[strings.ToLower(m.Repo)] {
+			used[m.HeadOID] = true
+		}
+	}
+	for k := range r.manifests {
+		if !used[k] {
+			delete(r.manifests, k)
+		}
+	}
+	for k := range r.pulls {
+		if !used[k] {
+			delete(r.pulls, k)
+		}
+	}
+	for k := range r.files {
+		if !used[k] {
+			delete(r.files, k)
+		}
+	}
+	for k := range r.warned {
+		if !used[k] {
+			delete(r.warned, k)
+		}
+	}
+}
+
 // warnOnce logs a failed call only the first time for key. Its caller holds r.mu.
 func (r *DepReader) warnOnce(key, msg string, args ...any) {
 	if r.warned[key] {
@@ -309,23 +393,25 @@ func (r *DepReader) warnOnce(key, msg string, args ...any) {
 	slog.Warn(msg, args...)
 }
 
-func manifestKey(head, file string) string { return head + ":" + file }
+func manifestKey(oid, file string) string { return oid + ":" + file }
 
 func (r *DepReader) readManifests(ctx context.Context, f depFetcher, prs []PR) {
 	now := r.now()
 	for _, parser := range r.parsers {
 		file := parser.File()
-		var todo []PR
-		heads := map[string]bool{}
+		var todo []fileAt
+		oids := map[string]bool{}
 		r.mu.Lock()
 		for _, p := range prs {
-			if p.HeadOID == "" || heads[p.HeadOID] {
-				continue
-			}
-			e, ok := r.manifests[manifestKey(p.HeadOID, file)]
-			if !ok || (e.failed && !e.retryAt.IsZero() && !now.Before(e.retryAt)) {
-				heads[p.HeadOID] = true
-				todo = append(todo, p)
+			for _, oid := range []string{p.HeadOID, p.BaseOID} {
+				if oid == "" || oids[oid] {
+					continue
+				}
+				e, ok := r.manifests[manifestKey(oid, file)]
+				if !ok || (e.failed && !e.retryAt.IsZero() && !now.Before(e.retryAt)) {
+					oids[oid] = true
+					todo = append(todo, fileAt{Repo: p.Repo, OID: oid, PR: p.URL})
+				}
 			}
 		}
 		r.mu.Unlock()
@@ -335,27 +421,27 @@ func (r *DepReader) readManifests(ctx context.Context, f depFetcher, prs []PR) {
 
 		files, err := f.readFiles(ctx, file, todo)
 		r.mu.Lock()
-		var failed []PR
-		for _, p := range todo {
-			k := manifestKey(p.HeadOID, file)
-			res, ok := files[p.HeadOID]
+		var failed []fileAt
+		for _, at := range todo {
+			k := manifestKey(at.OID, file)
+			res, ok := files[at.OID]
 			if !ok {
-				failed = append(failed, p)
+				failed = append(failed, at)
 				r.manifests[k] = manifestEntry{failed: true, retryAt: now.Add(depRetry)}
 				continue
 			}
 			delete(r.warned, k)
-			r.manifests[k] = r.parseOne(parser, p, res)
+			r.manifests[k] = r.parseOne(parser, at, res)
 		}
 		if len(failed) > 0 {
 			fresh := false
-			for _, p := range failed {
-				k := manifestKey(p.HeadOID, file)
+			for _, at := range failed {
+				k := manifestKey(at.OID, file)
 				fresh = fresh || !r.warned[k]
 				r.warned[k] = true
 			}
 			if fresh {
-				slog.Warn("read manifests", "file", file, "prs", len(failed), "err", err)
+				slog.Warn("read manifests", "file", file, "commits", len(failed), "err", err)
 			}
 		}
 		r.mu.Unlock()
@@ -363,33 +449,33 @@ func (r *DepReader) readManifests(ctx context.Context, f depFetcher, prs []PR) {
 }
 
 // parseOne parses one file. Its caller holds r.mu.
-func (r *DepReader) parseOne(parser manifestParser, p PR, res fileResult) manifestEntry {
+func (r *DepReader) parseOne(parser manifestParser, at fileAt, res fileResult) manifestEntry {
 	switch {
 	case res.Missing:
 		return manifestEntry{}
 	case res.Err != nil:
-		slog.Warn("read manifest", "pr", p.URL, "file", parser.File(), "err", res.Err)
+		slog.Warn("read manifest", "pr", at.PR, "oid", at.OID, "file", parser.File(), "err", res.Err)
 		return manifestEntry{failed: true}
 	}
 	m, err := parser.Parse([]byte(res.Text))
 	if err != nil {
-		slog.Warn("parse manifest", "pr", p.URL, "file", parser.File(), "err", err)
+		slog.Warn("parse manifest", "pr", at.PR, "oid", at.OID, "file", parser.File(), "err", err)
 		return manifestEntry{failed: true}
 	}
 	if m.Module != "" {
-		r.modRepos[strings.ToLower(m.Module)] = p.Repo
+		r.modRepos[strings.ToLower(m.Module)] = at.Repo
 	}
 	return manifestEntry{Manifest: m}
 }
 
-// repoOf maps a module path to its repo. A module line that honk read wins
-// over the path, because a module can name a repo that does not exist. Its
-// caller holds r.mu.
-func (r *DepReader) repoOf(mod string) string {
+// locate maps a module path to its repo and to the module's folder in that
+// repo. A module line that honk read wins over the path, because a module
+// can name a repo that does not exist. Its caller holds r.mu.
+func (r *DepReader) locate(mod string) (repo, dir string) {
 	p := strings.ToLower(mod)
 	for {
 		if repo, ok := r.modRepos[p]; ok {
-			return repo
+			return repo, moduleDir(mod, len(p))
 		}
 		i := strings.LastIndex(p, "/")
 		if i < 0 {
@@ -397,14 +483,84 @@ func (r *DepReader) repoOf(mod string) string {
 		}
 		p = p[:i]
 	}
-	return repoFromPath(mod)
+	repo = repoFromPath(mod)
+	if repo == "" {
+		return "", ""
+	}
+	return repo, moduleDir(mod, len("github.com/")+len(repo))
 }
 
-// deps gives the deps of all manifests of a PR. Its caller holds r.mu.
+// moduleDir gives the folder of mod in its repo, as "go/cp-shared/", when
+// mod[:root] is the path of the repo's root. A root module gives "". A major
+// version suffix such as /v2 can be a branch and not a folder, so honk drops it.
+func moduleDir(mod string, root int) string {
+	parts := strings.Split(strings.Trim(mod[root:], "/"), "/")
+	if last := parts[len(parts)-1]; len(last) > 1 && last[0] == 'v' && strings.Trim(last[1:], "0123456789") == "" {
+		parts = parts[:len(parts)-1]
+	}
+	dir := strings.Join(parts, "/")
+	if dir == "" {
+		return ""
+	}
+	return dir + "/"
+}
+
+// deps gives the deps of all manifests of a PR's head. Its caller holds r.mu.
 func (r *DepReader) deps(p PR) []Dep {
-	var out []Dep
+	out, _ := r.depsAt(p.HeadOID)
+	return out
+}
+
+// depsAt gives the deps of all manifests at a commit. ok is false when honk
+// did not read a manifest there. Its caller holds r.mu.
+func (r *DepReader) depsAt(oid string) (deps []Dep, ok bool) {
+	if oid == "" {
+		return nil, false
+	}
 	for _, parser := range r.parsers {
-		out = append(out, r.manifests[manifestKey(p.HeadOID, parser.File())].Deps...)
+		e, read := r.manifests[manifestKey(oid, parser.File())]
+		if !read || e.failed {
+			return nil, false
+		}
+		deps = append(deps, e.Deps...)
+	}
+	return deps, true
+}
+
+// bumped reports whether d, a dep at a PR's head, is new or has a higher
+// version than at the base. The base is the tip of the base branch, so a
+// base that moved past the head does not count as a bump.
+func bumped(d Dep, base []Dep) bool {
+	for _, b := range base {
+		if b.Module == d.Module {
+			return semver.Compare(d.Version, b.Version) > 0
+		}
+	}
+	return true
+}
+
+// pin is a dep that can make an edge: a commit of a module in another repo.
+type pin struct {
+	Dep
+	bumped bool
+	repo   string
+	dir    string    // the module's folder in repo
+	at     time.Time // the commit time in the pseudo-version
+}
+
+// pins gives the deps of p that can make edges. A tag is a release, so no
+// PR waits on it. A module in p's own repo is p's own code. An indirect dep
+// is a dep of a dep, which p does not pin for its own code. Its caller holds r.mu.
+func (r *DepReader) pins(p PR) []pin {
+	var out []pin
+	base, known := r.depsAt(p.BaseOID)
+	for _, d := range r.deps(p) {
+		repo, dir := r.locate(d.Module)
+		if d.SHA == "" || d.Indirect || repo == "" || strings.EqualFold(repo, p.Repo) {
+			continue
+		}
+		at, _ := module.PseudoVersionTime(d.Version)
+		out = append(out, pin{Dep: d, bumped: known && bumped(d, base), repo: repo, dir: dir, at: at})
 	}
 	return out
 }
@@ -412,23 +568,22 @@ func (r *DepReader) deps(p PR) []Dep {
 func pullsKey(repo, sha string) string { return strings.ToLower(repo) + "@" + sha }
 
 func (r *DepReader) readPulls(ctx context.Context, f depFetcher, prs []PR, orgs []string) {
-	type pin struct{ repo, sha string }
+	type ask struct{ repo, sha string }
 	now := r.now()
-	var todo []pin
+	var todo []ask
 	r.mu.Lock()
 	seen := map[string]bool{}
 	for _, p := range prs {
-		for _, d := range r.deps(p) {
-			repo := r.repoOf(d.Module)
-			if d.SHA == "" || !validRepo(repo) || strings.EqualFold(repo, p.Repo) || !containsFold(orgs, repoOwner(repo)) {
+		for _, pn := range r.pins(p) {
+			if !validRepo(pn.repo) || !containsFold(orgs, repoOwner(pn.repo)) {
 				continue
 			}
-			k := pullsKey(repo, d.SHA)
+			k := pullsKey(pn.repo, pn.SHA)
 			if e, ok := r.pulls[k]; seen[k] || (ok && now.Before(e.expires)) {
 				continue
 			}
 			seen[k] = true
-			todo = append(todo, pin{repo, d.SHA})
+			todo = append(todo, ask{pn.repo, pn.SHA})
 		}
 	}
 	r.mu.Unlock()
@@ -460,6 +615,74 @@ func (r *DepReader) readPulls(ctx context.Context, f depFetcher, prs []PR, orgs 
 	wg.Wait()
 }
 
+// readFileLists lists the files that your PRs in dependency repos change,
+// for the repos whose owner is one of orgs. A list is kept by head SHA, and a
+// failed call is tried again after depRetry.
+func (r *DepReader) readFileLists(ctx context.Context, f depFetcher, prs, mine []PR, orgs []string) {
+	now := r.now()
+	var todo []PR
+	r.mu.Lock()
+	depRepos := map[string]bool{}
+	for _, p := range prs {
+		for _, pn := range r.pins(p) {
+			if validRepo(pn.repo) && containsFold(orgs, repoOwner(pn.repo)) {
+				depRepos[strings.ToLower(pn.repo)] = true
+			}
+		}
+	}
+	heads := map[string]bool{}
+	for _, m := range mine {
+		if m.HeadOID == "" || heads[m.HeadOID] || !depRepos[strings.ToLower(m.Repo)] {
+			continue
+		}
+		e, ok := r.files[m.HeadOID]
+		if !ok || (e.failed && !now.Before(e.retryAt)) {
+			heads[m.HeadOID] = true
+			todo = append(todo, m)
+		}
+	}
+	r.mu.Unlock()
+	if len(todo) == 0 {
+		return
+	}
+
+	lists, err := f.prFiles(ctx, todo)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var failed int
+	for _, m := range todo {
+		l, ok := lists[m.HeadOID]
+		if !ok {
+			failed++
+			r.files[m.HeadOID] = filesEntry{failed: true, retryAt: now.Add(depRetry)}
+			continue
+		}
+		r.files[m.HeadOID] = filesEntry{fileList: l}
+	}
+	if failed > 0 {
+		r.warnOnce("files", "pr files", "prs", failed, "err", err)
+	} else {
+		delete(r.warned, "files")
+	}
+}
+
+// pinGrace is how long before a PR opens its commits can be. You often
+// commit, push and pin, and open the PR later.
+const pinGrace = 14 * 24 * time.Hour
+
+// likely reports whether m, one of your PRs in the repo of pn, can be the PR
+// that pn waits on. The dependent PR must bump the module, as a PR that
+// waits on new code moves its pin. A PR that opened long after the pinned
+// commit did not make it, and a PR that does not change the module's folder
+// does not change the module. Its caller holds r.mu.
+func (r *DepReader) likely(m PR, pn pin) bool {
+	if !pn.bumped || (!m.CreatedAt.IsZero() && pn.at.Before(m.CreatedAt.Add(-pinGrace))) {
+		return false
+	}
+	e, ok := r.files[m.HeadOID]
+	return ok && !e.failed && e.touches(pn.dir)
+}
+
 // buildEdges makes the candidate edges of each pin. It does not filter by org.
 // Its caller holds r.mu.
 func (r *DepReader) buildEdges(prs, mine []PR) []DepEdge {
@@ -478,22 +701,19 @@ func (r *DepReader) buildEdges(prs, mine []PR) []DepEdge {
 		out = append(out, e)
 	}
 	for _, p := range prs {
-		for _, d := range r.deps(p) {
-			repo := r.repoOf(d.Module)
-			if d.SHA == "" || repo == "" || strings.EqualFold(repo, p.Repo) {
-				continue
-			}
+		for _, pn := range r.pins(p) {
+			repo := pn.repo
 			if c, ok := canon[strings.ToLower(repo)]; ok {
 				repo = c
 			}
-			e := DepEdge{Kind: EdgeRepo, Module: d.Module, Version: d.Version, SHA: d.SHA, FromRepo: repo, ToRepo: p.Repo, ToPR: p.URL}
+			e := DepEdge{Kind: EdgeRepo, Module: pn.Module, Version: pn.Version, SHA: pn.SHA, FromRepo: repo, ToRepo: p.Repo, ToPR: p.URL, Bumped: pn.bumped}
 			add(e)
-			for _, ref := range r.pulls[pullsKey(repo, d.SHA)].open {
+			for _, ref := range r.pulls[pullsKey(repo, pn.SHA)].open {
 				e.Kind, e.FromPR = EdgeExact, ref.URL
 				add(e)
 			}
 			for _, m := range mine {
-				if strings.EqualFold(m.Repo, repo) {
+				if strings.EqualFold(m.Repo, repo) && r.likely(m, pn) {
 					e.Kind, e.FromPR = EdgeLikely, m.URL
 					add(e)
 				}
@@ -564,7 +784,7 @@ func (r *DepReader) Graph() DepGraph {
 		}
 		out := make([]Dep, len(deps))
 		for i, d := range deps {
-			d.Repo = r.repoOf(d.Module)
+			d.Repo, _ = r.locate(d.Module)
 			out[i] = d
 		}
 		g.Deps[p.URL] = out
@@ -578,16 +798,16 @@ const depBatch = 50
 // githubDeps reads dependencies from GitHub with a Client.
 type githubDeps struct{ c *Client }
 
-func (g githubDeps) readFiles(ctx context.Context, path string, prs []PR) (map[string]fileResult, error) {
+func (g githubDeps) readFiles(ctx context.Context, path string, ats []fileAt) (map[string]fileResult, error) {
 	out := map[string]fileResult{}
 	var errs []error
-	for batch := range slices.Chunk(prs, depBatch) {
+	for batch := range slices.Chunk(ats, depBatch) {
 		var q strings.Builder
 		vars := map[string]any{"path": path}
 		q.WriteString("query($path: String!")
 		for i, p := range batch {
 			owner, name, _ := strings.Cut(p.Repo, "/")
-			vars[fmt.Sprintf("o%d", i)], vars[fmt.Sprintf("n%d", i)], vars[fmt.Sprintf("s%d", i)] = owner, name, p.HeadOID
+			vars[fmt.Sprintf("o%d", i)], vars[fmt.Sprintf("n%d", i)], vars[fmt.Sprintf("s%d", i)] = owner, name, p.OID
 			fmt.Fprintf(&q, ", $o%d: String!, $n%d: String!, $s%d: GitObjectID!", i, i, i)
 		}
 		q.WriteString(") {")
@@ -617,7 +837,7 @@ func (g githubDeps) readFiles(ctx context.Context, path string, prs []PR) (map[s
 			case repo == nil:
 				res.Err = fmt.Errorf("cannot read repo %s", p.Repo)
 			case repo.Object == nil:
-				res.Err = fmt.Errorf("cannot find commit %s", p.HeadOID)
+				res.Err = fmt.Errorf("cannot find commit %s", p.OID)
 			case repo.Object.File == nil:
 				res.Missing = true
 			case repo.Object.File.Object == nil || repo.Object.File.Object.Text == nil:
@@ -627,7 +847,7 @@ func (g githubDeps) readFiles(ctx context.Context, path string, prs []PR) (map[s
 			default:
 				res.Text = *repo.Object.File.Object.Text
 			}
-			out[p.HeadOID] = res
+			out[p.OID] = res
 		}
 	}
 	return out, errors.Join(errs...)
@@ -695,4 +915,63 @@ func (g githubDeps) pullCards(ctx context.Context, refs []pullRef) ([]PR, error)
 		}
 	}
 	return out, nil
+}
+
+// prFilesPage is how many changed files honk reads of one PR. A PR that
+// changes more counts as changing every folder.
+const prFilesPage = 100
+
+func (g githubDeps) prFiles(ctx context.Context, prs []PR) (map[string]fileList, error) {
+	out := map[string]fileList{}
+	var errs []error
+	for batch := range slices.Chunk(prs, depBatch) {
+		var q strings.Builder
+		vars := map[string]any{}
+		q.WriteString("query(")
+		for i, p := range batch {
+			owner, name, _ := strings.Cut(p.Repo, "/")
+			vars[fmt.Sprintf("o%d", i)], vars[fmt.Sprintf("n%d", i)], vars[fmt.Sprintf("x%d", i)] = owner, name, p.Number
+			fmt.Fprintf(&q, "$o%d: String!, $n%d: String!, $x%d: Int!, ", i, i, i)
+		}
+		q.WriteString(") {")
+		for i := range batch {
+			fmt.Fprintf(&q, " p%d: repository(owner: $o%d, name: $n%d) { pullRequest(number: $x%d) { files(first: %d) { nodes { path } pageInfo { hasNextPage } } } }", i, i, i, i, prFilesPage)
+		}
+		q.WriteString(" }")
+
+		var data map[string]*struct {
+			PullRequest *struct {
+				Files *struct {
+					Nodes []struct {
+						Path string `json:"path"`
+					} `json:"nodes"`
+					PageInfo struct {
+						HasNextPage bool `json:"hasNextPage"`
+					} `json:"pageInfo"`
+				} `json:"files"`
+			} `json:"pullRequest"`
+		}
+		if err := g.c.graphql(ctx, q.String(), vars, &data); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for i, p := range batch {
+			repo := data[fmt.Sprintf("p%d", i)]
+			if repo == nil || repo.PullRequest == nil {
+				continue
+			}
+			// GitHub gives no list for a PR too large to diff.
+			files := repo.PullRequest.Files
+			if files == nil {
+				out[p.HeadOID] = fileList{Truncated: true}
+				continue
+			}
+			l := fileList{Truncated: files.PageInfo.HasNextPage}
+			for _, n := range files.Nodes {
+				l.Paths = append(l.Paths, n.Path)
+			}
+			out[p.HeadOID] = l
+		}
+	}
+	return out, errors.Join(errs...)
 }

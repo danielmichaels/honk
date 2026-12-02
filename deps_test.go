@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/mod/module"
 )
 
 func TestPinSHA(t *testing.T) {
@@ -79,54 +83,71 @@ func TestRepoOf(t *testing.T) {
 		"golang.org/x/mod":                           "",
 		"github.com/onlyowner":                       "",
 	} {
-		if got := r.repoOf(mod); got != want {
-			t.Errorf("repoOf(%q) = %q, want %q", mod, got, want)
+		if got, _ := r.locate(mod); got != want {
+			t.Errorf("locate(%q) = %q, want %q", mod, got, want)
 		}
 	}
 }
 
 // fakeDeps is a depFetcher with fixed answers.
 type fakeDeps struct {
-	mu       sync.Mutex
-	files    map[string]string // head SHA → go.mod; a missing head gives Missing
-	failHead map[string]bool   // head SHA → a failed read of that PR
-	readErr  error             // fails the whole read
-	dropHead map[string]bool   // head SHA → a PR in a failed batch
-	pullsErr error
-	cardsErr error
-	pulls    map[string][]pullRef // repo@sha → PRs
-	cards    map[string]PR        // URL → card
-	reads    []string             // head SHAs that readFiles got
-	pullHits int
-	cardRefs []pullRef
+	mu        sync.Mutex
+	files     map[string]string // OID → go.mod; a missing OID gives Missing
+	failHead  map[string]bool   // OID → a failed read of that commit
+	readErr   error             // fails the whole read
+	dropHead  map[string]bool   // OID → a commit in a failed batch
+	pullsErr  error
+	cardsErr  error
+	pulls     map[string][]pullRef // repo@sha → PRs
+	cards     map[string]PR        // URL → card
+	changed   map[string][]string  // head SHA → the files that the PR changes
+	truncated map[string]bool      // head SHA → the list is the first page only
+	filesErr  error
+	reads     []string // OIDs that readFiles got
+	fileHits  []string // head SHAs that prFiles got
+	pullHits  int
+	cardRefs  []pullRef
 }
 
-func (f *fakeDeps) readFiles(_ context.Context, _ string, prs []PR) (map[string]fileResult, error) {
+func (f *fakeDeps) readFiles(_ context.Context, _ string, ats []fileAt) (map[string]fileResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, p := range prs {
-		f.reads = append(f.reads, p.HeadOID)
+	for _, at := range ats {
+		f.reads = append(f.reads, at.OID)
 	}
 	if f.readErr != nil {
 		return nil, f.readErr
 	}
 	out := map[string]fileResult{}
 	var err error
-	for _, p := range prs {
-		if f.dropHead[p.HeadOID] {
+	for _, at := range ats {
+		if f.dropHead[at.OID] {
 			err = errors.New("batch failed")
 			continue
 		}
-		switch text, ok := f.files[p.HeadOID]; {
-		case f.failHead[p.HeadOID]:
-			out[p.HeadOID] = fileResult{Err: errors.New("saml")}
+		switch text, ok := f.files[at.OID]; {
+		case f.failHead[at.OID]:
+			out[at.OID] = fileResult{Err: errors.New("saml")}
 		case ok:
-			out[p.HeadOID] = fileResult{Text: text}
+			out[at.OID] = fileResult{Text: text}
 		default:
-			out[p.HeadOID] = fileResult{Missing: true}
+			out[at.OID] = fileResult{Missing: true}
 		}
 	}
 	return out, err
+}
+
+func (f *fakeDeps) prFiles(_ context.Context, prs []PR) (map[string]fileList, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]fileList{}
+	for _, p := range prs {
+		f.fileHits = append(f.fileHits, p.HeadOID)
+		if f.filesErr == nil {
+			out[p.HeadOID] = fileList{Paths: f.changed[p.HeadOID], Truncated: f.truncated[p.HeadOID]}
+		}
+	}
+	return out, f.filesErr
 }
 
 func (f *fakeDeps) commitPulls(_ context.Context, repo, sha string) ([]pullRef, error) {
@@ -167,6 +188,18 @@ require (
 )
 `
 
+// nexBaseGoMod is nex#227's go.mod at its base. At the head, nex#227 moves
+// podman and deno_isolate up, adds firecracker and other/lib, and keeps nex.
+const nexBaseGoMod = `module github.com/AcmeCorp/engine
+
+require (
+	github.com/example-org/engine v0.2.19-0.20261124233335-d1ebf0b2f817
+	github.com/example-org/runner.podman v0.0.0-20261001101010-000000000000
+	github.com/example-org/runner.deno_isolate v0.0.0-20261001101010-111111111111
+	github.com/nats-io/nats.go v1.37.0
+)
+`
+
 const (
 	nex227 = "https://github.com/AcmeCorp/engine/pull/227"
 	pod66  = "https://github.com/example-org/runner.podman/pull/66"
@@ -177,7 +210,7 @@ func nexSnapshot() *Snapshot {
 	return &Snapshot{
 		Me: "joe",
 		Mine: []PR{
-			{URL: nex227, Repo: "AcmeCorp/engine", Number: 227, HeadOID: "head227"},
+			{URL: nex227, Repo: "AcmeCorp/engine", Number: 227, HeadOID: "head227", BaseOID: "base227"},
 			{URL: pod66, Repo: "example-org/runner.podman", Number: 66, HeadOID: "head66"},
 		},
 	}
@@ -185,7 +218,8 @@ func nexSnapshot() *Snapshot {
 
 func nexFetcher() *fakeDeps {
 	return &fakeDeps{
-		files: map[string]string{"head227": nexGoMod},
+		files:   map[string]string{"head227": nexGoMod, "base227": nexBaseGoMod},
+		changed: map[string][]string{"head66": {"main.go"}},
 		pulls: map[string][]pullRef{
 			// Each pin of nex#227 is a merged commit on main.
 			"example-org/engine@d1ebf0b2f817":                       {{Repo: "example-org/engine", Number: 527, URL: "https://github.com/example-org/engine/pull/527"}},
@@ -290,10 +324,11 @@ func TestDepModuleLine(t *testing.T) {
 	f := &fakeDeps{files: map[string]string{
 		"h1": "module github.com/AcmeCorp/proxy-engine\n",
 		"h2": "module github.com/example-org/app\nrequire github.com/AcmeCorp/proxy-engine v0.0.0-20261101000000-abcdefabcdef\n",
-	}}
+	}, changed: map[string][]string{"h1": {"caddy.go"}}}
+	// b2 has no go.mod, so u2 adds proxy-engine.
 	snap := &Snapshot{Mine: []PR{
 		{URL: "u1", Repo: "example-org/engine-proxy", HeadOID: "h1"},
-		{URL: "u2", Repo: "example-org/app", HeadOID: "h2"},
+		{URL: "u2", Repo: "example-org/app", HeadOID: "h2", BaseOID: "b2"},
 	}}
 	r.Run(context.Background(), f, snap, []string{"example-org"})
 	got := edgeSet(r.Graph().Edges)
@@ -310,7 +345,7 @@ func TestDepCache(t *testing.T) {
 	snap := nexSnapshot()
 	r.Run(context.Background(), f, snap, nexOrgs)
 	r.Run(context.Background(), f, snap, nexOrgs)
-	if len(f.reads) != 2 { // head227 and head66, once each
+	if len(f.reads) != 3 { // head227, base227 and head66, once each
 		t.Errorf("reads = %v", f.reads)
 	}
 	if f.pullHits != 4 {
@@ -319,7 +354,7 @@ func TestDepCache(t *testing.T) {
 
 	clock = clock.Add(depRetry)
 	r.Run(context.Background(), f, snap, nexOrgs)
-	if len(f.reads) != 2 {
+	if len(f.reads) != 3 {
 		t.Errorf("go.mod was read again: %v", f.reads)
 	}
 	if f.pullHits != 8 {
@@ -337,7 +372,7 @@ func TestDepFailedRead(t *testing.T) {
 	snap := nexSnapshot()
 	r.Run(context.Background(), f, snap, nexOrgs)
 	r.Run(context.Background(), f, snap, nexOrgs)
-	if len(f.reads) != 2 {
+	if len(f.reads) != 3 {
 		t.Errorf("reads = %v", f.reads)
 	}
 
@@ -347,12 +382,12 @@ func TestDepFailedRead(t *testing.T) {
 	f = &fakeDeps{readErr: errors.New("502")}
 	r.Run(context.Background(), f, snap, nexOrgs)
 	r.Run(context.Background(), f, snap, nexOrgs)
-	if len(f.reads) != 2 {
+	if len(f.reads) != 3 {
 		t.Errorf("reads = %v", f.reads)
 	}
 	clock = clock.Add(depRetry)
 	r.Run(context.Background(), f, snap, nexOrgs)
-	if len(f.reads) != 4 {
+	if len(f.reads) != 6 {
 		t.Errorf("reads after retry = %v", f.reads)
 	}
 
@@ -476,7 +511,7 @@ func TestDepPartialRead(t *testing.T) {
 	r.Run(context.Background(), f, snap, nexOrgs)
 	clock = clock.Add(depRetry)
 	r.Run(context.Background(), f, snap, nexOrgs)
-	if !slices.Equal(f.reads, []string{"head227", "head66", "head66"}) {
+	if !slices.Equal(f.reads, []string{"head227", "base227", "head66", "head66"}) {
 		t.Errorf("reads = %v", f.reads)
 	}
 	if *warns != 1 {
@@ -534,5 +569,267 @@ func TestDepCardsFailure(t *testing.T) {
 	}
 	if len(f.cardRefs) != 2 {
 		t.Errorf("card refs = %+v", f.cardRefs)
+	}
+}
+
+func TestParseGoModIndirect(t *testing.T) {
+	// The live case: shandler is a dep of a dep in nearly every Go PR.
+	m, err := goModParser{}.Parse([]byte(`module github.com/AcmeCorp/engine
+
+require (
+	github.com/example-org/engine v0.2.19-0.20261124233335-d1ebf0b2f817
+	example.dev/shandler v0.0.0-20260106145239-fd7f0bc7a73d // indirect
+)
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Deps) != 2 || m.Deps[0].Indirect || !m.Deps[1].Indirect {
+		t.Errorf("deps = %+v", m.Deps)
+	}
+}
+
+func TestDepIndirect(t *testing.T) {
+	const shandler = "example.dev/shandler v0.0.0-20260106145239-fd7f0bc7a73d"
+	r := NewDepReader()
+	f := &fakeDeps{
+		files: map[string]string{
+			"h24": "module example.dev/shandler\n",
+			"h1":  "module github.com/o/app\nrequire " + shandler + " // indirect\n",
+			"h2":  "module github.com/o/svc\nrequire " + shandler + "\n",
+			"b2":  "module github.com/o/svc\nrequire " + shandler + " // indirect\n",
+		},
+		changed: map[string][]string{"h24": {"handler.go"}},
+	}
+	snap := &Snapshot{Mine: []PR{
+		{URL: "u24", Repo: "o/slog-handler", HeadOID: "h24"},
+		{URL: "u1", Repo: "o/app", HeadOID: "h1"},
+		{URL: "u2", Repo: "o/svc", HeadOID: "h2", BaseOID: "b2"},
+	}}
+	r.Run(context.Background(), f, snap, []string{"o"})
+	got := edgeSet(r.Graph().Edges)
+	// An indirect dep makes no edge. A dep that turns direct at the same
+	// version makes a repo edge, but it is not a bump, so no likely edge.
+	want := map[string]bool{"repo o/slog-handler  -> u2": true}
+	if !maps.Equal(got, want) {
+		t.Errorf("edges = %v, want %v", got, want)
+	}
+	for _, e := range r.Graph().Edges {
+		if e.Bumped {
+			t.Errorf("bumped edge: %+v", e)
+		}
+	}
+}
+
+func TestModuleDir(t *testing.T) {
+	r := NewDepReader()
+	r.modRepos["example.dev/shandler"] = "some-dev/slog-handler"
+	for mod, want := range map[string]string{
+		"github.com/AcmeCorp/api-server/go/cp-shared":    "go/cp-shared/",
+		"github.com/AcmeCorp/api-server/go/cp-shared/v3": "go/cp-shared/",
+		"github.com/example-org/plugin-sdk/v2":                "",
+		"github.com/example-org/engine":                                  "",
+		"github.com/example-org/kit.go/natsext":                     "natsext/",
+		"example.dev/shandler":                                      "",
+		"example.dev/shandler/sub":                                  "sub/",
+		"gopkg.in/yaml.v3":                                           "",
+	} {
+		if _, got := r.locate(mod); got != want {
+			t.Errorf("locate(%q) dir = %q, want %q", mod, got, want)
+		}
+	}
+}
+
+func TestFileListTouches(t *testing.T) {
+	l := fileList{Paths: []string{"web/app.ts", "go/cp-shared/x.go"}}
+	if !l.touches("go/cp-shared/") || !l.touches("") || l.touches("go/cp-api/") || l.touches("go/cp/") {
+		t.Error("touches is wrong")
+	}
+	if !(fileList{Truncated: true}).touches("go/cp-api/") {
+		t.Error("a truncated list must match any folder")
+	}
+}
+
+const (
+	protect848 = "https://github.com/AcmeCorp/guard/pull/848"
+	cp5098     = "https://github.com/AcmeCorp/api-server/pull/5098"
+	cpPin      = "v0.0.0-20260713213642-9e7fa19daebd"
+)
+
+// cpCase is the live case of protect#848: it pins cp-shared at a commit that
+// merged in July, and you have an unrelated open PR in api-server.
+func cpCase(created time.Time, changed []string) (*Snapshot, *fakeDeps) {
+	snap := &Snapshot{Mine: []PR{
+		{URL: protect848, Repo: "AcmeCorp/guard", Number: 848, HeadOID: "hp", BaseOID: "bp"},
+		{URL: cp5098, Repo: "AcmeCorp/api-server", Number: 5098, HeadOID: "hc", BaseOID: "bc", CreatedAt: created},
+	}}
+	f := &fakeDeps{
+		files: map[string]string{
+			"hp": "module github.com/AcmeCorp/guard\nrequire github.com/AcmeCorp/api-server/go/cp-shared " + cpPin + "\n",
+			"bp": "module github.com/AcmeCorp/guard\nrequire github.com/AcmeCorp/api-server/go/cp-shared v0.0.0-20260601000000-aaaaaaaaaaaa\n",
+			// api-server's own module pins cp-shared too: a self dep.
+			"hc": "module github.com/AcmeCorp/api-server\nrequire github.com/AcmeCorp/api-server/go/cp-shared v0.0.0-20261101000000-bbbbbbbbbbbb\n",
+		},
+		changed: map[string][]string{"hc": changed},
+	}
+	return snap, f
+}
+
+func TestDepLikelyRules(t *testing.T) {
+	july := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	nov := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	pinTime, _ := module.PseudoVersionTime(cpPin)
+	likely := "likely AcmeCorp/api-server " + cp5098 + " -> " + protect848
+	for _, c := range []struct {
+		name      string
+		created   time.Time
+		changed   []string
+		truncated bool
+		want      bool
+	}{
+		{"opened before the pin, changes cp-shared", july, []string{"go/cp-shared/x.go"}, false, true},
+		{"opened 5 minutes after the pin", pinTime.Add(5 * time.Minute), []string{"go/cp-shared/x.go"}, false, true},
+		{"opened 30 days after the pin", pinTime.Add(30 * 24 * time.Hour), []string{"go/cp-shared/x.go"}, false, false},
+		{"opened months after the pin", nov, []string{"go/cp-shared/x.go"}, false, false},
+		{"changes another folder", july, []string{"web/app.ts", "go/cp-api/y.go"}, false, false},
+		{"truncated list", july, []string{"web/app.ts"}, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			snap, f := cpCase(c.created, c.changed)
+			f.truncated = map[string]bool{"hc": c.truncated}
+			r := NewDepReader()
+			r.Run(context.Background(), f, snap, []string{"AcmeCorp"})
+			got := edgeSet(r.Graph().Edges)
+			if got[likely] != c.want {
+				t.Errorf("likely edge = %v, want %v: %v", got[likely], c.want, got)
+			}
+			if !got["repo AcmeCorp/api-server  -> "+protect848] {
+				t.Errorf("no repo edge: %v", got)
+			}
+			for e := range got {
+				if strings.HasSuffix(e, "-> "+cp5098) {
+					t.Errorf("self dep made an edge: %s", e)
+				}
+			}
+			if f.pullHits != 1 {
+				t.Errorf("commit pulls calls = %d, want 1: the self dep is not looked up", f.pullHits)
+			}
+		})
+	}
+}
+
+func TestDepBump(t *testing.T) {
+	july := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	likely := "likely AcmeCorp/api-server " + cp5098 + " -> " + protect848
+	for _, c := range []struct {
+		name, base string
+		bumped     bool
+	}{
+		{"moves the pin up", "v0.0.0-20260601000000-aaaaaaaaaaaa", true},
+		{"keeps the pin", cpPin, false},
+		{"the base moved past the head", "v0.0.0-20261001000000-cccccccccccc", false},
+		{"adds the module", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			snap, f := cpCase(july, []string{"go/cp-shared/x.go"})
+			f.files["bp"] = "module github.com/AcmeCorp/guard\n"
+			if c.base != "" {
+				f.files["bp"] += "require github.com/AcmeCorp/api-server/go/cp-shared " + c.base + "\n"
+			}
+			r := NewDepReader()
+			r.Run(context.Background(), f, snap, []string{"AcmeCorp"})
+			g := r.Graph()
+			if got := edgeSet(g.Edges)[likely]; got != c.bumped {
+				t.Errorf("likely edge = %v, want %v", got, c.bumped)
+			}
+			for _, e := range g.Edges {
+				if e.Bumped != c.bumped {
+					t.Errorf("bumped = %v, want %v: %+v", e.Bumped, c.bumped, e)
+				}
+			}
+		})
+	}
+
+	// A base that honk cannot read gives no bump.
+	snap, f := cpCase(july, []string{"go/cp-shared/x.go"})
+	f.failHead = map[string]bool{"bp": true}
+	r := NewDepReader()
+	r.Run(context.Background(), f, snap, []string{"AcmeCorp"})
+	for _, e := range r.Graph().Edges {
+		if e.Bumped || e.Kind == EdgeLikely {
+			t.Errorf("edge without a base: %+v", e)
+		}
+	}
+}
+
+func TestDepBumpExact(t *testing.T) {
+	r := NewDepReader()
+	f := nexFetcher()
+	r.Run(context.Background(), f, nexSnapshot(), nexOrgs)
+	bumps := map[string]bool{}
+	for _, e := range r.Graph().Edges {
+		bumps[string(e.Kind)+" "+e.FromRepo] = e.Bumped
+	}
+	want := map[string]bool{
+		"repo example-org/engine":                       false,
+		"repo example-org/runner.podman":             true,
+		"repo example-org/runner.deno_isolate":       true,
+		"repo AcmeCorp/runner.vm": true,
+		"repo other/lib":                            true,
+		"exact example-org/runner.deno_isolate":      true,
+		"likely example-org/runner.podman":           true,
+	}
+	if !maps.Equal(bumps, want) {
+		t.Errorf("bumps = %v, want %v", bumps, want)
+	}
+}
+
+func TestDepFileListCache(t *testing.T) {
+	r := NewDepReader()
+	clock := now
+	r.now = func() time.Time { return clock }
+	snap, f := cpCase(time.Time{}, []string{"go/cp-shared/x.go"})
+	snap.Mine = append(snap.Mine, PR{URL: "https://github.com/AcmeCorp/docs/pull/1", Repo: "AcmeCorp/docs", Number: 1, HeadOID: "hd"})
+	f.filesErr = errors.New("502")
+	r.Run(context.Background(), f, snap, []string{"AcmeCorp"})
+	r.Run(context.Background(), f, snap, []string{"AcmeCorp"})
+	if !slices.Equal(f.fileHits, []string{"hc"}) {
+		t.Errorf("file reads = %v: only PRs in a dependency repo, and a failure waits", f.fileHits)
+	}
+	for _, e := range r.Graph().Edges {
+		if e.Kind == EdgeLikely {
+			t.Errorf("likely edge without a file list: %+v", e)
+		}
+	}
+
+	f.filesErr = nil
+	clock = clock.Add(depRetry)
+	r.Run(context.Background(), f, snap, []string{"AcmeCorp"})
+	r.Run(context.Background(), f, snap, []string{"AcmeCorp"})
+	if !slices.Equal(f.fileHits, []string{"hc", "hc"}) {
+		t.Errorf("file reads = %v: a list is kept by head SHA", f.fileHits)
+	}
+	if !edgeSet(r.Graph().Edges)["likely AcmeCorp/api-server "+cp5098+" -> "+protect848] {
+		t.Error("no likely edge after the list came")
+	}
+}
+
+func TestDepPrune(t *testing.T) {
+	r := NewDepReader()
+	f := nexFetcher()
+	snap := nexSnapshot()
+	r.Run(context.Background(), f, snap, nexOrgs)
+	if len(r.manifests) != 3 || len(r.files) != 1 || len(r.pulls) != 4 {
+		t.Fatalf("caches: %d manifests, %d files, %d pulls", len(r.manifests), len(r.files), len(r.pulls))
+	}
+	r.warned[manifestKey("head227", "go.mod")] = true
+
+	snap.Mine = snap.Mine[1:] // nex#227 merged
+	r.Run(context.Background(), f, snap, nexOrgs)
+	if len(r.manifests) != 1 || len(r.pulls) != 0 || len(r.warned) != 0 {
+		t.Errorf("caches: %v manifests, %v pulls, %v warned", r.manifests, r.pulls, r.warned)
+	}
+	if len(r.files) != 0 {
+		t.Errorf("files = %v: pod66 is no longer in a dependency repo of any PR", r.files)
 	}
 }
