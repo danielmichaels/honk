@@ -214,6 +214,41 @@ func TestGraphURLCase(t *testing.T) {
 	}
 }
 
+// A PR is idle when the menu skips it for its age. A reached PR has no
+// update time, but it is never idle.
+func TestGraphIdleMatchesMenu(t *testing.T) {
+	in := graphFixture()
+	in.Opt = Options{StaleAfter: 60 * 24 * time.Hour}
+	in.Snap.Mine[0].UpdatedAt = graphNow.Add(-in.Opt.StaleAfter - time.Hour)
+	in.Snap.ReviewRequests[0].UpdatedAt = graphNow.Add(-in.Opt.StaleAfter)
+
+	fresh := buildGraph(graphInput{Snap: in.Snap, Deps: in.Deps, Now: in.Now})
+	g := buildGraph(in)
+	menu := map[string]bool{}
+	for _, a := range Decide(in.Snap, in.Now, in.Opt) {
+		menu[prID(a.Repo, a.Number)] = true
+	}
+	before := map[string]PRNode{}
+	for _, p := range fresh.PRs {
+		before[p.ID] = p
+		if p.Idle {
+			t.Errorf("%s is idle with no idle setting", p.ID)
+		}
+	}
+	var idle []string
+	for _, p := range g.PRs {
+		if p.Idle {
+			idle = append(idle, p.ID)
+		}
+		if hid := before[p.ID].Action != "" && !menu[p.ID]; hid != p.Idle {
+			t.Errorf("%s: idle %v, but the menu hides it: %v", p.ID, p.Idle, hid)
+		}
+	}
+	if got, want := strings.Join(idle, " "), "nex/app#7"; got != want {
+		t.Errorf("idle %q, want %q", got, want)
+	}
+}
+
 func TestGraphDropsStaleEdges(t *testing.T) {
 	in := graphFixture()
 	gone := "https://github.com/nex/old/pull/1"

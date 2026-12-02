@@ -23,9 +23,9 @@ export function RepoBox({ data }: NodeProps<RepoBoxNode>) {
   return (
     <div className="repo-box">
       <div className="repo-head">
-        <Handle type="target" position={Position.Left} />
+        <Handle type="source" position={Position.Left} />
         <span>{data.name}</span>
-        <Handle type="source" position={Position.Right} />
+        <Handle type="target" position={Position.Right} />
       </div>
     </div>
   );
@@ -35,7 +35,7 @@ export function PRCard({ data: { pr } }: NodeProps<CardNode>) {
   const ci = pr.ci?.toLowerCase();
   return (
     <div className={`card ${pr.scope}`}>
-      <Handle type="target" position={Position.Left} />
+      <Handle type="target" position={Position.Right} />
       <div className="card-top">
         <span className="num">#{pr.number}</span>
         <span className="title" title={pr.title}>
@@ -60,7 +60,7 @@ export function PRCard({ data: { pr } }: NodeProps<CardNode>) {
         )}
         <span className="reason">{pr.reason ?? (pr.author ? `@${pr.author}` : "")}</span>
       </div>
-      <Handle type="source" position={Position.Right} />
+      <Handle type="source" position={Position.Left} />
     </div>
   );
 }

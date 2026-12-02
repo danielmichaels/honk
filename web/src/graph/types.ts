@@ -19,6 +19,7 @@ export type PRNode = {
   icon?: string;
   reason?: string;
   scope: "mine" | "snapshot" | "reached";
+  idle: boolean;
   stack?: { id: string; position: number; size: number };
   updated_at?: string;
 };

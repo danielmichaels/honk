@@ -55,6 +55,11 @@ type Options struct {
 	TeamHonk   bool
 }
 
+// Idle is true when a PR last updated at updated is too old for the menu.
+func (o Options) Idle(updated, now time.Time) bool {
+	return o.StaleAfter > 0 && now.Sub(updated) > o.StaleAfter
+}
+
 // Decide turns a snapshot into a list of actions. It is a pure function, so the
 // rules are easy to test and to change.
 func Decide(s *Snapshot, now time.Time, opt Options) []Action {
@@ -67,7 +72,7 @@ func Decide(s *Snapshot, now time.Time, opt Options) []Action {
 		seen[a.URL] = true
 		out = append(out, a)
 	}
-	stale := func(t time.Time) bool { return opt.StaleAfter > 0 && now.Sub(t) > opt.StaleAfter }
+	stale := func(t time.Time) bool { return opt.Idle(t, now) }
 
 	// 1. Someone asked you for a review.
 	for _, p := range s.ReviewRequests {

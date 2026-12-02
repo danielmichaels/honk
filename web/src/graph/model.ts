@@ -9,9 +9,10 @@ export type Scope = "mine" | "reach" | "all";
 // repo: repo edges only. exact: exact edges, else the repo edge. likely: exact and likely edges, else the repo edge.
 export type Mapping = "repo" | "exact" | "likely";
 
-export type Toggles = { scope: Scope; mapping: Mapping; showHidden: boolean };
+// showIdle: also show the PRs that the menu hides as idle.
+export type Toggles = { scope: Scope; mapping: Mapping; showHidden: boolean; showIdle: boolean };
 
-export const defaultToggles: Toggles = { scope: "reach", mapping: "likely", showHidden: false };
+export const defaultToggles: Toggles = { scope: "reach", mapping: "likely", showHidden: false, showIdle: false };
 
 export type ViewEdge = {
   id: string;
@@ -42,8 +43,10 @@ const mappingKinds: Record<Mapping, EdgeKind[]> = {
 };
 
 // filterGraph gives the part of g that the toggles show.
+// An idle PR that does not show takes its edges with it.
 export function filterGraph(g: Graph, t: Toggles): View {
-  const prs = new Map(g.prs.map((p) => [p.id, p]));
+  const all = t.showIdle ? g.prs : g.prs.filter((p) => !p.idle);
+  const prs = new Map(all.map((p) => [p.id, p]));
   const repos = new Set(g.repos.map((r) => r.id));
   const hidden = new Set(g.edits.hidden.map((h) => edgeID(h.kind, h.from, h.to)));
 
@@ -60,9 +63,9 @@ export function filterGraph(g: Graph, t: Toggles): View {
 
   const shown = new Set<string>();
   if (t.scope === "all") {
-    g.prs.forEach((p) => shown.add(p.id));
+    all.forEach((p) => shown.add(p.id));
   } else {
-    g.prs.filter((p) => p.scope === "mine").forEach((p) => shown.add(p.id));
+    all.filter((p) => p.scope === "mine").forEach((p) => shown.add(p.id));
     if (t.scope === "reach") {
       const links = new Map<string, string[]>();
       const link = (a: string, b: string) => links.set(a, [...(links.get(a) ?? []), b]);
@@ -126,12 +129,13 @@ export const PAD = 12;
 const EMPTY = { w: 220, h: HEADER + 2 * PAD };
 
 // elkGraph gives ELK's input for v. Hidden edges do not count, so Show hidden does not move nodes.
+// Edges run from right to left, so a PR sits left of the PRs it depends on.
 export function elkGraph(v: View): ElkNode {
   return {
     id: "root",
     layoutOptions: {
       "elk.algorithm": "layered",
-      "elk.direction": "RIGHT",
+      "elk.direction": "LEFT",
       "elk.hierarchyHandling": "INCLUDE_CHILDREN",
       "elk.spacing.nodeNode": "24",
       "elk.layered.spacing.nodeNodeBetweenLayers": "64",

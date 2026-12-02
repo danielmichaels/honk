@@ -73,6 +73,7 @@ type PRNode struct {
 	Icon      string     `json:"icon,omitempty"`
 	Reason    string     `json:"reason,omitempty"`
 	Scope     string     `json:"scope"`
+	Idle      bool       `json:"idle"` // the menu hides it, as no one updated it for too long
 	Stack     *PRStackAt `json:"stack,omitempty"`
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 }
@@ -164,6 +165,7 @@ func buildGraph(in graphInput) Graph {
 			scope = ScopeMine
 		}
 		n := card(p, scope)
+		n.Idle = in.Opt.Idle(p.UpdatedAt, in.Now)
 		if a, ok := actions[p.URL]; ok {
 			n.Action, n.Icon, n.Reason = string(a.Kind), kindIcon[a.Kind], a.Reason
 		}

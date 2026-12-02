@@ -12,6 +12,7 @@ const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
   url: `https://github.com/${repo}/pull/${n}`,
   draft: false,
   scope,
+  idle: false,
 });
 
 // The shape of graphFixture in ui_test.go: nex/app#7 depends on nex/lib.
@@ -37,7 +38,7 @@ function fixture(): Graph {
 }
 
 const ids = (v: { edges: { id: string }[] }) => v.edges.map((e) => e.id).sort();
-const t = (over: Partial<Toggles>): Toggles => ({ scope: "all", mapping: "likely", showHidden: false, ...over });
+const t = (over: Partial<Toggles>): Toggles => ({ scope: "all", mapping: "likely", showHidden: false, showIdle: false, ...over });
 
 test("mapping picks the edge kinds, and exact wins over likely", () => {
   const g = fixture();
@@ -121,7 +122,8 @@ test("ELK lays out nested boxes, and a saved place wins", async () => {
   const at = new Map(laid.map((n) => [n.id, n]));
   const app = at.get("nex/app")!;
   const lib = at.get("nex/lib")!;
-  assert.ok(lib.x + lib.w <= app.x, "the dependency is left of its dependent");
+  const app7 = at.get("nex/app#7")!;
+  assert.ok(app.x + app7.x + app7.w <= lib.x, "the dependent is left of its dependency");
   assert.equal(at.get("nex/app#8")!.x, 400);
   assert.ok(at.get("nex/app#7")!.x < 999, "a place in another parent does not apply");
   assert.ok(at.get("nex/app#7")!.y >= HEADER);
@@ -135,4 +137,45 @@ test("a card stays out of its box's header", async () => {
   const card = laid.find((n) => n.id === "nex/app#8")!;
   assert.equal(card.x, PAD);
   assert.equal(card.y, HEADER);
+});
+
+test("a dependent card is left of its dependency in the same box", async () => {
+  const g = fixture();
+  g.edits.manual = [{ from: "nex/app#8", to: "nex/app#7" }];
+  const at = new Map((await layout(filterGraph(g, t({})), {})).map((n) => [n.id, n]));
+  const top = at.get("nex/app#8")!;
+  const bottom = at.get("nex/app#7")!;
+  assert.ok(bottom.x + bottom.w <= top.x, "app#7 is left of app#8");
+});
+
+test("Show idle off hides idle PRs, their edges, and boxes left empty", () => {
+  const g = fixture();
+  const idle = (id: string) => (g.prs.find((p) => p.id === id)!.idle = true);
+  idle("nex/lib#3");
+  idle("nex/svc#9");
+  g.edits.manual = [{ from: "nex/app#8", to: "nex/svc#9" }];
+
+  const off = filterGraph(g, t({}));
+  assert.deepEqual(off.prs.map((p) => p.id), ["nex/app#7", "nex/app#8", "nex/lib#4"]);
+  assert.deepEqual(ids(off), ["exact:nex/lib#4->nex/app#7"]);
+  assert.deepEqual(off.repos.map((r) => r.id), ["nex/app", "nex/lib"]);
+
+  const on = filterGraph(g, t({ showIdle: true }));
+  assert.equal(on.prs.length, 5);
+  assert.deepEqual(ids(on), ["exact:nex/lib#3->nex/app#7", "exact:nex/lib#4->nex/app#7", "manual:nex/app#8->nex/svc#9"]);
+
+  idle("nex/app#7");
+  const mine = filterGraph(g, t({ scope: "reach" }));
+  assert.deepEqual(mine.prs.map((p) => p.id), ["nex/app#8"]);
+  assert.deepEqual(mine.repos.map((r) => r.id), ["nex/app"]);
+  assert.deepEqual(ids(mine), []);
+});
+
+test("a repo box with no shown PR stays for its repo edge", () => {
+  const g = fixture();
+  g.prs.filter((p) => p.repo === "nex/lib").forEach((p) => (p.idle = true));
+  g.edges = g.edges.filter((e) => e.kind === "repo");
+  const v = filterGraph(g, t({}));
+  assert.deepEqual(v.repos.map((r) => r.id), ["nex/app", "nex/lib", "nex/svc"]);
+  assert.deepEqual(ids(v), ["repo:nex/lib->nex/app#7"]);
 });

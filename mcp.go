@@ -115,7 +115,7 @@ func buildPRList(snap *Snapshot, now time.Time, opt Options, includeIdle bool) P
 		}
 	}
 	for _, p := range snap.Mine {
-		if acted[p.URL] || (!includeIdle && opt.StaleAfter > 0 && now.Sub(p.UpdatedAt) > opt.StaleAfter) {
+		if acted[p.URL] || (!includeIdle && opt.Idle(p.UpdatedAt, now)) {
 			continue
 		}
 		out.YourOtherPRs = append(out.YourOtherPRs, PRItem{Repo: p.Repo, Number: p.Number, Title: p.Title,
@@ -136,7 +136,7 @@ func waitReason(p PR, now time.Time, opt Options) string {
 	if p.IsDraft {
 		parts = append(parts, "draft")
 	}
-	if opt.StaleAfter > 0 && now.Sub(p.UpdatedAt) > opt.StaleAfter {
+	if opt.Idle(p.UpdatedAt, now) {
 		parts = append(parts, fmt.Sprintf("idle for %d days, so honk skips it", int(now.Sub(p.UpdatedAt).Hours()/24)))
 	}
 	switch p.CI {

@@ -284,6 +284,14 @@ function GraphPage() {
             />
             Show hidden
           </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={toggles.showIdle}
+              onChange={(e) => setToggles({ ...toggles, showIdle: e.target.checked })}
+            />
+            Show idle
+          </label>
           <button onClick={resetLayout} disabled={!graph}>
             Reset layout
           </button>
