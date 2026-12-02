@@ -14,8 +14,8 @@ import {
   type OnBeforeDelete,
   type OnNodeDrag,
 } from "@xyflow/react";
-import { layout } from "./layout.ts";
-import { autoEdges, defaultToggles, filterGraph, type Laid, type Mapping, type Scope, type Toggles, type View, type ViewEdge } from "./model.ts";
+import { layout, type Layout } from "./layout.ts";
+import { autoEdges, defaultToggles, filterGraph, inPort, outPort, type Mapping, type Scope, type Toggles, type View, type ViewEdge } from "./model.ts";
 import { DepEdgeView, PRCard, RepoBox, UnhideContext, type CardNode, type DepEdge, type RepoBoxNode } from "./parts.tsx";
 import type { Edits, Graph, GraphEdit } from "./types.ts";
 
@@ -64,7 +64,7 @@ function GraphPage() {
   const [graph, setGraph] = useState<Graph>();
   const [error, setError] = useState<string>();
   const [toggles, setToggles] = useState<Toggles>(defaultToggles);
-  const [laid, setLaid] = useState<{ view: View; nodes: Laid[] }>();
+  const [laid, setLaid] = useState<{ view: View } & Layout>();
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<DepEdge>([]);
   const [connecting, setConnecting] = useState(false);
@@ -139,7 +139,7 @@ function GraphPage() {
     if (!view || !graph) return;
     let stale = false;
     layout(view, graph.edits.places)
-      .then((nodes) => !stale && setLaid({ view, nodes }))
+      .then((l) => !stale && setLaid({ view, ...l }))
       .catch((e) => setError(`layout: ${e}`));
     return () => {
       stale = true;
@@ -155,14 +155,14 @@ function GraphPage() {
       return laid.nodes.map((l): GraphNode => {
         const base = { id: l.id, position: { x: l.x, y: l.y }, deletable: false, selected: selected.has(l.id) };
         if (l.parent === undefined) {
-          return { ...base, type: "repo", data: { name: repos.get(l.id)?.name ?? l.id }, style: { width: l.w, height: l.h } };
+          return { ...base, type: "repo", data: { name: repos.get(l.id)?.name ?? l.id, ports: l.ports }, style: { width: l.w, height: l.h } };
         }
         return {
           ...base,
           type: "pr",
           parentId: l.parent,
           extent: "parent",
-          data: { pr: prs.get(l.id)! },
+          data: { pr: prs.get(l.id)!, ports: l.ports },
           style: { width: l.w, height: l.h },
         };
       });
@@ -177,6 +177,7 @@ function GraphPage() {
 
   useEffect(() => {
     if (!laid) return;
+    const extra = new Set(laid.view.extra);
     setEdges((prev) => {
       const selected = new Set(prev.filter((e) => e.selected).map((e) => e.id));
       return laid.view.edges.map((e): DepEdge => {
@@ -184,17 +185,19 @@ function GraphPage() {
         const cls = [e.kind, e.kind === "repo" && e.bumped && "bumped", e.hidden && "hidden", lit && "lit", focus && !lit && "dim"]
           .filter(Boolean)
           .join(" ");
+        const route = laid.routes[e.id];
         return {
           id: e.id,
           source: e.from,
           target: e.to,
+          ...(route ? { sourceHandle: outPort(e.id), targetHandle: inPort(e.id) } : {}),
           type: "dep",
           className: cls,
           selected: selected.has(e.id),
           deletable: !e.hidden,
           zIndex: lit ? 1 : 0,
           markerEnd: { type: MarkerType.ArrowClosed, color: e.bumped && e.kind === "repo" ? bumpedColor : colors[e.kind], width: 16, height: 16 },
-          data: { edge: e },
+          data: { edge: e, route, extra },
         };
       });
     });

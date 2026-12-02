@@ -1,10 +1,13 @@
 // Plain elkjs needs web-worker, which Vite cannot bundle. The bundled build runs in this thread.
 import ELK from "elkjs/lib/elk.bundled.js";
-import { elkGraph, placeNodes, type Laid, type View } from "./model.ts";
+import { elkGraph, placeNodes, routesOf, type Laid, type Route, type View } from "./model.ts";
 import type { Place } from "./types.ts";
 
 const elk = new ELK();
 
-export async function layout(v: View, places: Record<string, Place>): Promise<Laid[]> {
-  return placeNodes(v, await elk.layout(elkGraph(v)), places);
+export type Layout = { nodes: Laid[]; routes: Record<string, Route> };
+
+export async function layout(v: View, places: Record<string, Place>): Promise<Layout> {
+  const laid = await elk.layout(elkGraph(v));
+  return { nodes: placeNodes(v, laid, places), routes: routesOf(laid) };
 }

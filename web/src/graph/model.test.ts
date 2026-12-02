@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout } from "./layout.ts";
-import { autoEdges, defaultToggles, elkGraph, filterGraph, HEADER, PAD, type Toggles } from "./model.ts";
+import { autoEdges, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, PAD, roundPath, routesOf, type Rect, type Toggles } from "./model.ts";
 import type { Graph, PRNode } from "./types.ts";
 
 const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
@@ -37,6 +37,7 @@ function fixture(): Graph {
   };
 }
 
+const nodesOf = async (...a: Parameters<typeof layout>) => (await layout(...a)).nodes;
 const ids = (v: { edges: { id: string }[] }) => v.edges.map((e) => e.id).sort();
 const t = (over: Partial<Toggles>): Toggles => ({ scope: "all", mapping: "likely", showHidden: false, showIdle: false, ...over });
 
@@ -114,7 +115,7 @@ test("ELK lays out nested boxes, and a saved place wins", async () => {
     "nex/app#7": { parent: "nex/other", x: 999, y: 999 },
   };
   const v = filterGraph(g, t({}));
-  const laid = await layout(v, g.edits.places);
+  const laid = await nodesOf(v, g.edits.places);
   assert.deepEqual(
     laid.map((n) => n.id),
     ["nex/app", "nex/app#7", "nex/app#8", "nex/lib", "nex/lib#3", "nex/lib#4", "nex/svc", "nex/svc#9"],
@@ -133,7 +134,7 @@ test("ELK lays out nested boxes, and a saved place wins", async () => {
 test("a card stays out of its box's header", async () => {
   const g = fixture();
   g.edits.places = { "nex/app#8": { parent: "nex/app", x: -40, y: 3 } };
-  const laid = await layout(filterGraph(g, t({})), g.edits.places);
+  const laid = await nodesOf(filterGraph(g, t({})), g.edits.places);
   const card = laid.find((n) => n.id === "nex/app#8")!;
   assert.equal(card.x, PAD);
   assert.equal(card.y, HEADER);
@@ -142,7 +143,7 @@ test("a card stays out of its box's header", async () => {
 test("a dependent card is left of its dependency in the same box", async () => {
   const g = fixture();
   g.edits.manual = [{ from: "nex/app#8", to: "nex/app#7" }];
-  const at = new Map((await layout(filterGraph(g, t({})), {})).map((n) => [n.id, n]));
+  const at = new Map((await nodesOf(filterGraph(g, t({})), {})).map((n) => [n.id, n]));
   const top = at.get("nex/app#8")!;
   const bottom = at.get("nex/app#7")!;
   assert.ok(bottom.x + bottom.w <= top.x, "app#7 is left of app#8");
@@ -302,14 +303,155 @@ test("Show hidden does not move the nodes that show without it", async () => {
     { from: "sio/nex#530", to: "ce/exo#90", kind: "exact", module: "m", version: "v" },
   );
   g.edits.hidden = [{ from: "sio/nex#530", to: "ce/exo#90", kind: "exact" }];
-  const off = await layout(filterGraph(g, defaultToggles), {});
+  const off = await nodesOf(filterGraph(g, defaultToggles), {});
   const onView = filterGraph(g, { ...defaultToggles, showHidden: true });
   assert.deepEqual(onView.extra, ["ce/exo#90", "ce/exo"]);
-  const on = new Map((await layout(onView, {})).map((n) => [n.id, n]));
+  const on = new Map((await nodesOf(onView, {})).map((n) => [n.id, n]));
   for (const n of off) {
     const m = on.get(n.id)!;
     assert.deepEqual([m.x, m.y], [n.x, n.y], n.id);
   }
   const top = Math.max(...off.filter((n) => !n.parent).map((n) => n.y + n.h));
   assert.ok(on.get("ce/exo")!.y > top, "a box for a hidden edge goes below the others");
+});
+
+// The screenshot case: five dependency boxes bump two PRs each in one box.
+function fanIn(): Graph {
+  const deps = ["d/a", "d/b", "d/c", "d/d", "d/e"];
+  return {
+    me: "me",
+    repos: [{ id: "t/app", name: "t/app" }, ...deps.map((id) => ({ id, name: id }))],
+    stacks: [],
+    prs: [pr("t/app", 1, "mine"), pr("t/app", 2, "mine")],
+    edges: deps.flatMap((from) =>
+      [1, 2].map((n) => ({ from, to: `t/app#${n}`, kind: "repo" as const, module: from, version: "v1", bumped: true })),
+    ),
+    edits: { manual: [], hidden: [], places: {} },
+  };
+}
+
+test("a box has one port for each box edge into it, in the order of their sources", async () => {
+  const v = filterGraph(fanIn(), defaultToggles);
+  const into = v.edges.filter((e) => e.to === "t/app");
+  assert.equal(into.length, 5);
+  const { nodes, routes } = await layout(v, {});
+  const at = new Map(nodes.map((n) => [n.id, n]));
+  const box = at.get("t/app")!;
+  const ys = into.map((e) => box.ports![inPort(e.id)]);
+  assert.ok(ys.every((y) => y !== undefined && y >= 0 && y <= box.h));
+  assert.equal(new Set(ys).size, 5, "no two edges end at one point");
+  const bySource = [...into].sort((a, b) => at.get(a.from)!.y - at.get(b.from)!.y);
+  const byPort = [...into].sort((a, b) => box.ports![inPort(a.id)] - box.ports![inPort(b.id)]);
+  assert.deepEqual(byPort.map((e) => e.id), bySource.map((e) => e.id), "the edges do not cross at the box");
+  for (const e of into) {
+    const end = routes[e.id].points.at(-1)!;
+    assert.ok(Math.abs(end.x - (box.x + box.w)) <= 2, e.id);
+    assert.ok(Math.abs(end.y - (box.y + box.ports![inPort(e.id)])) <= 2, e.id);
+  }
+});
+
+test("box edge labels sit toward their source and do not overlap", async () => {
+  const v = filterGraph(fanIn(), defaultToggles);
+  const { nodes, routes } = await layout(v, {});
+  const at = new Map(nodes.map((n) => [n.id, n]));
+  const into = v.edges.filter((e) => e.to === "t/app");
+  assert.ok(into.every((e) => noteOf(e) === "2 PRs"));
+  const labels = into.map((e) => routes[e.id].label!);
+  const meets = (a: Rect, b: Rect) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  for (let i = 0; i < labels.length; i++) for (let j = i + 1; j < labels.length; j++) assert.ok(!meets(labels[i], labels[j]), `${i} and ${j}`);
+  const box = at.get("t/app")!;
+  for (const e of into) {
+    const l = routes[e.id].label!;
+    const src = at.get(e.from)!;
+    assert.ok(src.x - (l.x + l.w) <= l.x - (box.x + box.w), `${e.id}: the label is not nearer the target`);
+  }
+});
+
+test("a label reads bumped, or the number of PRs", () => {
+  const e = { id: "x", from: "a", to: "b", kind: "repo" as const, hidden: false, bumped: true };
+  const m = { module: "m", version: "v", bumped: true };
+  assert.equal(noteOf({ ...e, members: [{ pr: "b#1", ...m }] }), "bumped");
+  assert.equal(noteOf({ ...e, members: [{ pr: "b#1", ...m }, { pr: "b#2", ...m }] }), "2 PRs");
+  assert.equal(noteOf({ ...e, bumped: false, members: [{ pr: "b#1", ...m, bumped: false }] }), "");
+  assert.equal(noteOf({ ...e, hidden: true, members: [{ pr: "b#1", ...m }] }), "");
+});
+
+test("routesOf makes ELK's routes absolute and runs them from the dependency", () => {
+  const routes = routesOf({
+    id: "root",
+    children: [{ id: "box", x: 100, y: 50, children: [{ id: "card", x: 10, y: 20 }] }],
+    edges: [
+      {
+        id: "e",
+        sources: ["card"],
+        targets: ["other"],
+        container: "box",
+        sections: [{ id: "s", startPoint: { x: 0, y: 0 }, bendPoints: [{ x: 20, y: 0 }, { x: 20, y: 30 }], endPoint: { x: 40, y: 30 } }],
+        labels: [{ id: "l", text: "2 PRs", x: 25, y: 5, width: 40, height: 14 }],
+      },
+      { id: "bare", sources: ["a"], targets: ["b"] },
+    ],
+  });
+  assert.deepEqual(routes.e.points, [
+    { x: 140, y: 80 },
+    { x: 120, y: 80 },
+    { x: 120, y: 50 },
+    { x: 100, y: 50 },
+  ]);
+  assert.deepEqual(routes.e.label, { x: 125, y: 55, w: 40, h: 14 });
+  assert.equal(routes.bare, undefined);
+});
+
+test("fitRoute snaps a route to its handles, and gives up on a moved end", () => {
+  const pts = [
+    { x: 100, y: 10 },
+    { x: 50, y: 10 },
+    { x: 50, y: 40 },
+    { x: 0, y: 40 },
+  ];
+  assert.deepEqual(fitRoute(pts, { x: 101, y: 11 }, { x: -1, y: 41 }), [
+    { x: 101, y: 11 },
+    { x: 50, y: 11 },
+    { x: 50, y: 41 },
+    { x: -1, y: 41 },
+  ]);
+  assert.equal(fitRoute(pts, { x: 300, y: 10 }, { x: 0, y: 40 }), undefined);
+  const d = roundPath(pts);
+  assert.ok(d.startsWith("M 100 10") && d.endsWith("L 0 40"));
+  assert.equal(d.match(/Q/g)?.length, 2);
+});
+
+test("Show hidden does not change the label of a box edge to a PR that shows only for a hidden edge", async () => {
+  const dep = { module: "m", version: "v" };
+  const g: Graph = {
+    me: "me",
+    repos: ["s", "t", "r", "q"].map((id) => ({ id, name: id })),
+    stacks: [],
+    prs: [pr("s", 1, "mine"), pr("t", 1, "mine"), pr("t", 2, "reached"), pr("q", 1, "mine")],
+    edges: [
+      { from: "t#1", to: "s#1", kind: "exact", ...dep },
+      { from: "q#1", to: "t#1", kind: "exact", ...dep },
+      { from: "t#2", to: "s#1", kind: "exact", ...dep },
+      { from: "r", to: "s#1", kind: "repo", bumped: true, ...dep },
+      { from: "r", to: "t#1", kind: "repo", ...dep },
+      { from: "r", to: "t#2", kind: "repo", ...dep },
+    ],
+    edits: { manual: [], hidden: [{ from: "t#2", to: "s#1", kind: "exact" }], places: {} },
+  };
+  const off = filterGraph(g, defaultToggles);
+  const on = filterGraph(g, { ...defaultToggles, showHidden: true });
+  assert.deepEqual(on.extra, ["t#2"]);
+  const bundle = on.edges.find((e) => e.id === "repo:r->t")!;
+  assert.equal(bundle.members?.length, 2);
+  assert.equal(noteOf(bundle, new Set(on.extra)), noteOf(off.edges.find((e) => e.id === "repo:r->t")!, new Set(off.extra)));
+  assert.deepEqual(elkGraph(on), elkGraph(off));
+
+  const a = await layout(off, {});
+  const b = new Map((await layout(on, {})).nodes.map((n) => [n.id, n]));
+  // Box t grows to hold t#2 below its other card. Nothing else changes.
+  for (const n of a.nodes) {
+    const m = b.get(n.id)!;
+    assert.deepEqual([m.x, m.y, m.ports], [n.x, n.y, n.ports], n.id);
+    if (n.id !== "t") assert.deepEqual([m.w, m.h], [n.w, n.h], n.id);
+  }
 });
