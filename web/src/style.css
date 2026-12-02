@@ -26,8 +26,13 @@ h1 {
   font-size: 24px;
 }
 
-.me {
+.me,
+.nav {
   color: var(--muted);
+}
+
+.nav:hover {
+  color: inherit;
 }
 
 header label {

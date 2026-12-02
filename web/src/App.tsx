@@ -56,6 +56,9 @@ export default function App() {
       <header>
         <h1>🪿 honk</h1>
         {list && <span className="me">@{list.me}</span>}
+        <a className="nav" href="/graph">
+          Graph
+        </a>
         <label>
           <input type="checkbox" checked={idle} onChange={(e) => setIdle(e.target.checked)} />
           Show idle PRs

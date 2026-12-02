@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout } from "./layout.ts";
-import { autoEdges, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pinsOf, repoDepsApplies, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles } from "./model.ts";
+import { applyEdit, autoEdges, cycleEdges, parseToggles, undoEdits, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pinsOf, repoDepsApplies, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles, type View, type ViewEdge } from "./model.ts";
 import type { Graph, PRNode } from "./types.ts";
 
 const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
@@ -536,18 +536,23 @@ const fanOut = new Set([SID]);
 test("a stack holds its shown PRs, bottom first, and its header counts the whole stack", () => {
   const v = filterGraph(stackFixture(), defaultToggles);
   assert.deepEqual(v.stacks, [
-    { id: SID, repo: "o/app", number: 9, size: 4, members: ["o/app#102", "o/app#101", "o/app#103"], folded: true, head: "1 of 4" },
+    { id: SID, repo: "o/app", number: 9, size: 4, members: ["o/app#102", "o/app#101", "o/app#103"], folded: true, head: "3 shown of 4" },
   ]);
   const fanned = filterGraph(stackFixture(), defaultToggles, fanOut).stacks[0];
   assert.equal(fanned.folded, false);
-  assert.equal(fanned.head, "3 of 4 PRs");
+  assert.equal(fanned.head, "3 shown of 4");
 
   // When the bottom PR does not show, the next one is on top.
   const g = stackFixture();
   g.prs.find((p) => p.id === "o/app#102")!.idle = true;
   const top = filterGraph(g, defaultToggles).stacks[0];
   assert.deepEqual(top.members, ["o/app#101", "o/app#103"]);
-  assert.equal(top.head, "2 of 4");
+  assert.equal(top.head, "2 shown of 4");
+
+  // A whole stack names the place of its top card, or counts its PRs.
+  const mine: Toggles = { ...defaultToggles, scope: "mine", showIdle: true };
+  assert.equal(filterGraph(stackFixture(), mine).stacks[0].head, "1 of 4");
+  assert.equal(filterGraph(stackFixture(), mine, fanOut).stacks[0].head, "4 PRs");
 });
 
 test("an edge to a folded stack ends on the stack, with a label that names its PRs", () => {
@@ -557,6 +562,7 @@ test("an edge to a folded stack ends on the stack, with a label that names its P
   assert.equal(lib.to, SID);
   assert.deepEqual(lib.under?.map((u) => u.to), ["o/app#103", "o/app#101"]);
   assert.equal(noteOf(lib), "#101, #103");
+  assert.equal(lib.tip, "#101 PR 101\n#103 PR 103");
   assert.equal(noteOf(v.edges.find((e) => e.kind === "manual")!), "#103");
   assert.deepEqual(elkGraph(v).edges?.find((e) => e.id === lib.id)?.labels?.[0].text, "#101, #103");
 });
@@ -1016,4 +1022,102 @@ test("a bent route that would run through its own end nodes goes, and the page d
   const l = await layout(v, { "d/a": { parent: "", x: -900, y: 600 } });
   assert.equal(l.routes["repo:d/a->t/app"], undefined);
   assert.ok(l.routes["repo:d/b->t/app"], "the other route stays");
+});
+
+test("a mention PR shows only with Show mentions, in every scope", () => {
+  const g = bodyFixture();
+  g.prs.push(pr("x/y", 1, "reached"));
+  g.repos.push({ id: "x/y", name: "x/y" });
+  g.edges.push({ from: "x/y#1", to: "ce/cp#5098", kind: "body", quote: "See x/y#1.", module: "", version: "" });
+  for (const scope of ["linked", "mine", "reach", "all"] as const) {
+    const off = filterGraph(g, { ...defaultToggles, scope });
+    assert.ok(!off.prs.some((p) => p.id === "x/y#1"), scope);
+    assert.ok(!off.repos.some((r) => r.id === "x/y"), scope);
+  }
+  for (const scope of ["linked", "reach", "all"] as const) {
+    assert.ok(filterGraph(g, { ...defaultToggles, scope, mentions: true }).prs.some((p) => p.id === "x/y#1"), scope);
+  }
+  // A hidden mention brings its PR back only with Show hidden.
+  g.edits.hidden = [{ from: "x/y#1", to: "ce/cp#5098", kind: "body" }];
+  const all = { ...defaultToggles, scope: "all" as const, mentions: true };
+  assert.ok(!filterGraph(g, all).prs.some((p) => p.id === "x/y#1"));
+  assert.deepEqual(filterGraph(g, { ...all, showHidden: true }).extra.includes("x/y#1"), true);
+});
+
+test("cycleEdges marks the edges on a cycle, and no edge of a chain", () => {
+  const e = (from: string, to: string, kind: ViewEdge["kind"] = "exact", hidden = false): ViewEdge => ({ id: `${kind}:${from}->${to}`, from, to, kind, hidden });
+  const view = (edges: ViewEdge[]): View => ({ repos: [], prs: [], edges, stacks: [], extra: [] });
+  assert.deepEqual([...cycleEdges(view([e("a", "b"), e("b", "c"), e("a", "c")]))], []);
+  assert.deepEqual([...cycleEdges(view([e("a", "b"), e("b", "c"), { ...e("c", "a", "body"), waits: true }, e("c", "d")]))].sort(), [
+    "body:c->a",
+    "exact:a->b",
+    "exact:b->c",
+  ]);
+  // "Needs b" in a, and "Follow-up: a" in b: the mention sets no merge order.
+  const waits: ViewEdge = { ...e("b", "a", "body"), waits: true };
+  const mention: ViewEdge = { ...e("a", "b", "body"), waits: false };
+  assert.deepEqual([...cycleEdges(view([waits, mention]))], []);
+  assert.deepEqual([...cycleEdges(view([waits, { ...mention, id: "pile", under: [mention] }]))], []);
+  assert.deepEqual([...cycleEdges(view([waits, { ...mention, waits: true }]))].sort(), ["body:a->b", "body:b->a"]);
+  // A hidden edge does not close a cycle.
+  assert.deepEqual([...cycleEdges(view([e("a", "b"), e("b", "a", "exact", true)]))], []);
+
+  // #102 is the bottom of the stack, so #101 waits on it. A manual edge
+  // that makes #102 wait on #103 closes a cycle through the stack's order.
+  const g = stackFixture();
+  g.edits.manual.push({ from: "o/app#103", to: "o/app#102" });
+  const fanned = filterGraph(g, defaultToggles, fanOut);
+  assert.deepEqual([...cycleEdges(fanned)].sort(), [
+    "body:o/app#102->o/app#101",
+    "manual:o/app#103->o/app#102",
+    "stack:o/app#101->o/app#103",
+    "stack:o/app#102->o/app#101",
+  ]);
+  // A folded pile drops the edges inside it, so no drawn edge is on the cycle.
+  assert.deepEqual([...cycleEdges(filterGraph(g, defaultToggles))], []);
+
+  // A pile does not make a cycle that its PRs do not have: lib#5 feeds
+  // #101, and #102, below it, waits on nothing that lib#5 reaches.
+  const h = stackFixture();
+  h.edits.manual.push({ from: "o/app#102", to: "o/lib#5" });
+  assert.deepEqual([...cycleEdges(filterGraph(h, defaultToggles))], []);
+  h.edits.manual.push({ from: "o/app#103", to: "o/lib#5" });
+  assert.deepEqual([...cycleEdges(filterGraph(h, defaultToggles))].sort(), [
+    "exact:o/lib#5->o/app#stack-9",
+    "manual:o/app#stack-9->o/lib#5",
+  ]);
+});
+
+test("undoEdits reverts the edits of a delete, and applyEdit makes them as the server does", () => {
+  const g = stackFixture();
+  const v = filterGraph(g, defaultToggles);
+  const lib = v.edges.find((e) => e.kind === "exact")!;
+  const del = removeEdits(lib);
+  assert.deepEqual(undoEdits(del), [
+    { op: "unhide_edge", from: "o/lib#5", to: "o/app#101", kind: "exact" },
+    { op: "unhide_edge", from: "o/lib#5", to: "o/app#103", kind: "exact" },
+  ]);
+  const manual = removeEdits(v.edges.find((e) => e.kind === "manual")!);
+  assert.deepEqual(undoEdits(manual), [{ op: "add_edge", from: "o/app#103", to: "o/other#7" }]);
+
+  const before = g.edits;
+  const after = [...del, ...manual].reduce(applyEdit, before);
+  assert.equal(after.hidden.length, 2);
+  assert.equal(after.manual.length, 0);
+  assert.deepEqual(undoEdits([...del, ...manual]).reduce(applyEdit, after), before);
+  assert.equal(applyEdit(after, del[0]), after);
+});
+
+test("parseToggles keeps good fields and drops bad ones", () => {
+  assert.deepEqual(parseToggles(null), defaultToggles);
+  assert.deepEqual(parseToggles("{bad"), defaultToggles);
+  assert.deepEqual(parseToggles("[1]"), defaultToggles);
+  assert.deepEqual(parseToggles('"linked"'), defaultToggles);
+  const all: Toggles = { scope: "reach", mapping: "exact", showHidden: true, showIdle: true, mentions: true, repoDeps: true };
+  assert.deepEqual(parseToggles(JSON.stringify(all)), all);
+  assert.deepEqual(parseToggles('{"scope":"nope","mapping":"repo","showIdle":"yes","mentions":true,"extra":1}'), {
+    ...defaultToggles,
+    mapping: "repo",
+    mentions: true,
+  });
 });

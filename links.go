@@ -46,7 +46,7 @@ var (
 	// closeRe matches a closing keyword at the end of the text before a
 	// link. GitHub closes the issue that such a link names.
 	closeRe = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:)?\s*$`)
-	waitRe  = regexp.MustCompile(`(?i)\b(?:needs?|needed|depends? on|dependent on|depending on|requires?|required|blocked (?:by|on)|on top of|wait(?:s|ing)? (?:on|for)|builds? on|built on|stacked on|based on)\b`)
+	waitRe  = regexp.MustCompile(`(?i)\b(?:needs?|needed|depends? on|dependent on|depending on|requires?|required|blocked (?:by|on)|on top of|wait(?:s|ing)? (?:on|for)|builds? on|built on|stacked on|based on|pinned to (?:the )?commit of)\b`)
 	// "after" says that the PR waits only when the link follows it.
 	afterRe   = regexp.MustCompile(`(?i)\bafter[\s(*_]*$`)
 	listRe    = regexp.MustCompile(`^\s*(?:[-*+]|[0-9]+[.)])\s`)

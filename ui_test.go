@@ -462,7 +462,7 @@ func TestGraphEditsAtOnce(t *testing.T) {
 
 func TestTrayGraphInputWhileDepsRun(t *testing.T) {
 	snap := nexSnapshot()
-	tr := &tray{seenOrgs: map[string]bool{"AcmeCorp": true, "example-org": true}, deps: NewDepReader(), snap: snap}
+	tr := &tray{seenOrgs: map[string]bool{"AcmeCorp": true, "example-org": true}, deps: NewDepReader(), links: NewLinkReader(), snap: snap}
 	var wg sync.WaitGroup
 	wg.Go(func() { tr.readDeps(nexFetcher(), snap) })
 	wg.Go(func() {
@@ -486,6 +486,23 @@ func TestGraphBumped(t *testing.T) {
 	for _, e := range g.Edges {
 		if want := e.Kind == EdgeRepo; e.Bumped != want {
 			t.Errorf("edge %+v: bumped %v, want %v", e, e.Bumped, want)
+		}
+	}
+}
+
+func TestGraphReading(t *testing.T) {
+	for _, reading := range []bool{true, false} {
+		h := uiHandler(testHost, nil, func() graphInput {
+			in := graphFixture()
+			in.Reading = reading
+			return in
+		}, testStore(t))
+		w := do(t, h, "GET", "/api/graph", "", nil)
+		var g struct {
+			Reading *bool `json:"reading"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &g); err != nil || g.Reading == nil || *g.Reading != reading {
+			t.Errorf("reading %v: body %s", reading, w.Body)
 		}
 	}
 }

@@ -87,6 +87,12 @@ func TestParseLinksWaits(t *testing.T) {
 		"Tested after the deploy, see a/b#1.":       false,
 		"Tested after deploy. See a/b#1":            false,
 		"Needs e.g. a/b#1":                          true,
+		"Pinned to the commit of a/b#1.":            true,
+		"go.mod is pinned to commit of a/b#1":       true,
+		"Pinned to a/b#1.":                          false,
+		"Pinned to Go 1.24; see a/b#1":              false,
+		"Pinned the version. See a/b#1.":            false,
+		"The pinned issue: a/b#1":                   false,
 	}
 	for body, want := range cases {
 		ls := parseLinks(body, "a/c", 2)
@@ -443,5 +449,21 @@ func TestLinkPartialError(t *testing.T) {
 	}
 	if *warns != 1 {
 		t.Errorf("%d warnings, want 1", *warns)
+	}
+}
+
+func TestTrayReadingUntilBothRan(t *testing.T) {
+	snap, f := linkCase()
+	tr := &tray{seenOrgs: map[string]bool{"AcmeCorp": true, "example-org": true}, deps: NewDepReader(), links: NewLinkReader(), snap: snap}
+	if !tr.graphInput().Reading {
+		t.Error("not reading before any run")
+	}
+	tr.readLinks(f, snap)
+	if !tr.graphInput().Reading {
+		t.Error("not reading before the dependency run")
+	}
+	tr.deps.ran.Store(true)
+	if tr.graphInput().Reading {
+		t.Error("reading after both runs")
 	}
 }

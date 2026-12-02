@@ -2,7 +2,7 @@
 // It imports only types, so `node --test` runs it without a build.
 
 import type { ElkNode } from "elkjs/lib/elk-api";
-import type { AutoEdge, EdgeKind, Graph, GraphEdit, Place, PRNode, RepoNode } from "./types.ts";
+import type { AutoEdge, EdgeKind, Edits, Graph, GraphEdit, Place, PRNode, RepoNode } from "./types.ts";
 
 // linked: the PRs at either end of a PR edge, and your PRs that bump a dependency.
 // mine: your PRs. reach: your PRs and the PRs that edges join to them. all: every PR honk lists.
@@ -47,6 +47,8 @@ export type ViewEdge = {
   // in under. Its note names the PRs of the stack that those edges join.
   under?: ViewEdge[];
   note?: string;
+  // tip names the PRs of the note with their titles, one on each line.
+  tip?: string;
 };
 
 // StackView is one stack on the canvas. Members holds the PRs that show, in
@@ -61,7 +63,7 @@ export type StackView = {
   size: number;
   members: string[];
   folded: boolean;
-  head: string; // the text of the header, such as "1 of 4"
+  head: string; // the text of the header, such as "1 of 4" or "2 shown of 4"
   inner?: ViewEdge;
 };
 
@@ -106,6 +108,111 @@ export function removeEdits(e: ViewEdge): GraphEdit[] {
 
 export function unhideEdits(e: ViewEdge): GraphEdit[] {
   return autoEdges(e).map((a) => ({ op: "unhide_edge", ...a }));
+}
+
+// undoEdits gives the edits that undo es, in reverse order. A move and a
+// reset of places have no undo here.
+export function undoEdits(es: GraphEdit[]): GraphEdit[] {
+  return es
+    .flatMap((e): GraphEdit[] => {
+      switch (e.op) {
+        case "add_edge":
+          return [{ ...e, op: "delete_edge" }];
+        case "delete_edge":
+          return [{ ...e, op: "add_edge" }];
+        case "hide_edge":
+          return [{ ...e, op: "unhide_edge" }];
+        case "unhide_edge":
+          return [{ ...e, op: "hide_edge" }];
+        default:
+          return [];
+      }
+    })
+    .reverse();
+}
+
+const sameEdge = (a: { from: string; to: string }, b: { from: string; to: string }) => a.from === b.from && a.to === b.to;
+
+// applyEdit gives the edits after e, as the server makes them. The page
+// shows an edge edit at once, and puts the old edits back when the save fails.
+export function applyEdit(ed: Edits, e: GraphEdit): Edits {
+  switch (e.op) {
+    case "add_edge":
+      return ed.manual.some((m) => sameEdge(m, e)) ? ed : { ...ed, manual: [...ed.manual, { from: e.from, to: e.to }] };
+    case "delete_edge":
+      return { ...ed, manual: ed.manual.filter((m) => !sameEdge(m, e)) };
+    case "hide_edge":
+      return ed.hidden.some((h) => sameEdge(h, e) && h.kind === e.kind)
+        ? ed
+        : { ...ed, hidden: [...ed.hidden, { from: e.from, to: e.to, kind: e.kind }] };
+    case "unhide_edge":
+      return { ...ed, hidden: ed.hidden.filter((h) => !(sameEdge(h, e) && h.kind === e.kind)) };
+    case "move":
+      return { ...ed, places: { ...ed.places, [e.id]: { parent: e.parent, x: e.x, y: e.y } } };
+    case "reset_places":
+      return { ...ed, places: {} };
+  }
+}
+
+// parseToggles reads toggles that the page saved. A field that is missing
+// or has a bad value takes its default.
+export function parseToggles(raw: string | null): Toggles {
+  let o: unknown;
+  try {
+    o = JSON.parse(raw ?? "{}");
+  } catch {
+    return { ...defaultToggles };
+  }
+  if (typeof o !== "object" || o === null || Array.isArray(o)) return { ...defaultToggles };
+  const r = o as Record<string, unknown>;
+  const pick = <T>(v: unknown, ok: readonly T[], d: T): T => (ok.includes(v as T) ? (v as T) : d);
+  const flag = (k: keyof Toggles) => (typeof r[k] === "boolean" ? (r[k] as boolean) : (defaultToggles[k] as boolean));
+  return {
+    scope: pick(r.scope, ["linked", "mine", "reach", "all"] as const, defaultToggles.scope),
+    mapping: pick(r.mapping, ["repo", "exact", "likely"] as const, defaultToggles.mapping),
+    showHidden: flag("showHidden"),
+    showIdle: flag("showIdle"),
+    mentions: flag("mentions"),
+    repoDeps: flag("repoDeps"),
+  };
+}
+
+// cycleEdges gives the IDs of the edges on a cycle. On a cycle, merge
+// order has no meaning, and no one edge is more to blame than the others.
+// The walk is on the PR edges under each edge, so a pile does not make a
+// cycle that its PRs do not have. Each stack adds the order of its shown
+// members, as the bottom PR merges first. Hidden edges and mentions do not count.
+export function cycleEdges(v: View): Set<string> {
+  const extra = new Set(v.extra);
+  const next = new Map<string, Set<string>>();
+  const link = (a: string, b: string) => next.set(a, (next.get(a) ?? new Set()).add(b));
+  const live = v.edges.filter((e) => !e.hidden);
+  // A mention does not say that a PR waits, so it sets no merge order.
+  const pairs = (e: ViewEdge) =>
+    (e.under ?? [e]).filter((u) => !(u.kind === "body" && !u.waits)).map((u) => [u.from, u.to] as const);
+  for (const e of live) for (const [a, b] of pairs(e)) link(a, b);
+  for (const s of v.stacks) {
+    const col = s.members.filter((m) => !extra.has(m));
+    for (let i = 0; i + 1 < col.length; i++) link(col[i], col[i + 1]);
+  }
+  const seen = new Map<string, Set<string>>();
+  const reach = (start: string): Set<string> => {
+    let out = seen.get(start);
+    if (out) return out;
+    out = new Set();
+    const todo = [start];
+    for (let id = todo.pop(); id !== undefined; id = todo.pop()) {
+      for (const n of next.get(id) ?? []) {
+        if (!out.has(n)) {
+          out.add(n);
+          todo.push(n);
+        }
+      }
+    }
+    seen.set(start, out);
+    return out;
+  };
+  return new Set(live.filter((e) => pairs(e).some(([a, b]) => reach(b).has(a))).map((e) => e.id));
 }
 
 // repoDepsApplies says whether Show repo deps changes the view: only with
@@ -154,7 +261,19 @@ export function filterGraph(g: Graph, t: Toggles, fanned: ReadonlySet<string> = 
   const shown = new Set<string>();
   const extra = new Set<string>();
   if (t.scope === "all") {
-    all.forEach((p) => shown.add(p.id));
+    // A PR that only an edge reaches, such as a mention, shows only with an
+    // edge that shows, as in the other scopes.
+    all.filter((p) => p.scope !== "reached").forEach((p) => shown.add(p.id));
+    prLinks.forEach((e) => {
+      for (const id of [e.from, e.to]) if (prs.get(id)?.scope === "reached") shown.add(id);
+    });
+    if (t.showHidden) {
+      prEdges
+        .filter(hiddenAuto)
+        .flatMap((e) => [e.from, e.to])
+        .filter((id) => !shown.has(id) && prs.get(id)?.scope === "reached")
+        .forEach((id) => extra.add(id));
+    }
   } else if (t.scope === "linked") {
     prLinks.forEach((e) => shown.add(e.from).add(e.to));
     auto.filter((e) => bumps(e) && !hiddenAuto(e)).forEach((e) => shown.add(e.to));
@@ -262,7 +381,8 @@ function foldStacks(v: View, g: Graph, fanned: ReadonlySet<string>): View {
     const order = [...ps].sort((a, b) => Number(extra.has(a.id)) - Number(extra.has(b.id)) || pos(a) - pos(b));
     const size = info.get(id)?.size ?? ps[0].stack!.size;
     const folded = !fanned.has(id);
-    const shown = order.length === size ? `${size} PRs` : `${order.length} of ${size} PRs`;
+    // Size counts the PRs that the snapshot or the toggles leave out, too.
+    const short = order.length < size;
     return {
       id,
       repo: ps[0].repo,
@@ -270,7 +390,7 @@ function foldStacks(v: View, g: Graph, fanned: ReadonlySet<string>): View {
       size,
       members: order.map((p) => p.id),
       folded,
-      head: folded ? `${pos(order[0])} of ${size}` : shown,
+      head: short ? `${order.length} shown of ${size}` : folded ? `${pos(order[0])} of ${size}` : `${size} PRs`,
     };
   });
   stacks.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -278,6 +398,8 @@ function foldStacks(v: View, g: Graph, fanned: ReadonlySet<string>): View {
   const pile = new Map<string, string>();
   for (const s of stacks.filter((s) => s.folded)) for (const m of s.members) pile.set(m, s.id);
   const num = new Map(v.prs.map((p) => [p.id, `#${p.number}`]));
+  const title = new Map(v.prs.map((p) => [p.id, p.title]));
+  const byNumber = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
   const edges: ViewEdge[] = [];
   const merged = new Map<string, ViewEdge>();
   for (const e of v.edges) {
@@ -311,7 +433,12 @@ function foldStacks(v: View, g: Graph, fanned: ReadonlySet<string>): View {
       const b = pile.has(u.to) ? num.get(u.to) : undefined;
       return a && b ? `${a} → ${b}` : (a ?? b)!;
     });
-    f.note = [...new Set(names)].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).join(", ");
+    f.note = [...new Set(names)].sort(byNumber).join(", ");
+    const named = new Set(f.under!.flatMap((u) => [u.from, u.to].filter((id) => pile.has(id))));
+    f.tip = [...named]
+      .map((id) => `${num.get(id)}${title.get(id) ? ` ${title.get(id)}` : ""}`)
+      .sort(byNumber)
+      .join("\n");
   }
 
   for (const s of stacks) {

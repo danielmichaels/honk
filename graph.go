@@ -27,6 +27,9 @@ type graphInput struct {
 	Deps DepGraph  // already filtered by org
 	Opt  Options
 	Now  time.Time
+	// Reading is true until the dependency and link readers each end a
+	// first run, so the edges can still be incomplete.
+	Reading bool
 }
 
 // graphSource gives what the menubar holds now.
@@ -40,6 +43,9 @@ type Graph struct {
 	PRs    []PRNode    `json:"prs"`
 	Edges  []AutoEdge  `json:"edges"`
 	Edits  EdgeEdits   `json:"edits"`
+	// Reading is true while honk has not yet read the dependencies once
+	// since it started. The page then says that the graph is not final.
+	Reading bool `json:"reading"`
 }
 
 type RepoNode struct {
@@ -119,7 +125,7 @@ func parsePRURL(u string) (repo string, n int, ok bool) {
 
 // buildGraph joins the snapshot and the dependency graph. The caller adds the edits.
 func buildGraph(in graphInput) Graph {
-	g := Graph{Me: in.Snap.Me, Repos: []RepoNode{}, Stacks: []StackNode{}, PRs: []PRNode{}, Edges: []AutoEdge{}}
+	g := Graph{Me: in.Snap.Me, Repos: []RepoNode{}, Stacks: []StackNode{}, PRs: []PRNode{}, Edges: []AutoEdge{}, Reading: in.Reading}
 	repos := map[string]RepoNode{}
 	stacks := map[string]StackNode{}
 	prs := map[string]PRNode{}

@@ -166,7 +166,7 @@ func (t *tray) graphInput() graphInput {
 	t.mu.Lock()
 	snap, pollErr, opt := t.snap, t.pollErr, t.settings.Options()
 	t.mu.Unlock()
-	return graphInput{Snap: snap, Err: pollErr, Deps: t.depGraph(), Opt: opt, Now: time.Now()}
+	return graphInput{Snap: snap, Err: pollErr, Deps: t.depGraph(), Opt: opt, Now: time.Now(), Reading: !t.deps.Ran() || !t.links.Ran()}
 }
 
 func (t *tray) poke() {

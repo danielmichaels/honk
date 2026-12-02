@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Controls,
   MarkerType,
@@ -18,16 +18,19 @@ import {
 } from "@xyflow/react";
 import { layout, type Layout } from "./layout.ts";
 import {
-  defaultToggles,
+  applyEdit,
+  cycleEdges,
   filterGraph,
   inPort,
   layoutKey,
   outPort,
+  parseToggles,
   pileMoves,
   pruneFanned,
   refit,
   removeEdits,
   repoDepsApplies,
+  undoEdits,
   unhideEdits,
   type PileStart,
   type Mapping,
@@ -53,16 +56,42 @@ import type { Edits, Graph, GraphEdit } from "./types.ts";
 const nodeTypes = { repo: RepoBox, stack: StackBox, pr: PRCard };
 const edgeTypes = { dep: DepEdgeView };
 
-const colors: Record<ViewEdge["kind"], string> = {
+// The colors of the arrowheads. They match the colors in graph.css.
+type Palette = Record<ViewEdge["kind"] | "bumped" | "cycle", string>;
+
+const light: Palette = {
   repo: "#868e96",
   exact: "#1c7ed6",
   likely: "#1c7ed6",
   body: "#0ca678",
   manual: "#ae3ec9",
   stack: "#f08c00",
+  bumped: "#e8590c",
+  cycle: "#e03131",
 };
 
-const bumpedColor = "#e8590c";
+const dark: Palette = {
+  repo: "#adb5bd",
+  exact: "#4dabf7",
+  likely: "#4dabf7",
+  body: "#38d9a9",
+  manual: "#da77f2",
+  stack: "#ffa94d",
+  bumped: "#ff922b",
+  cycle: "#ff6b6b",
+};
+
+const darkQuery = typeof window === "undefined" ? undefined : window.matchMedia("(prefers-color-scheme: dark)");
+
+function useDark(): boolean {
+  return useSyncExternalStore(
+    (change) => {
+      darkQuery?.addEventListener("change", change);
+      return () => darkQuery?.removeEventListener("change", change);
+    },
+    () => !!darkQuery?.matches,
+  );
+}
 
 const kindNames: Record<ViewEdge["kind"], string> = {
   repo: "repo",
@@ -74,12 +103,13 @@ const kindNames: Record<ViewEdge["kind"], string> = {
 };
 
 // The legend's entries: an edge kind, or one of its styles.
-type LegendKey = ViewEdge["kind"] | "bumped" | "mention";
+type LegendKey = ViewEdge["kind"] | "bumped" | "mention" | "cycle";
 
 const legendNames: Partial<Record<LegendKey, string>> = {
   bumped: "repo, bumped",
   body: "body, waits",
   mention: "body, mention",
+  cycle: "cycle",
 };
 
 const isStack = (id: string) => id.includes("#stack-");
@@ -89,10 +119,38 @@ type GraphNode = RepoBoxNode | StackBoxNode | CardNode;
 
 // The page keeps the fanned stacks in the browser, not in edges.json.
 const FANNED_KEY = "honk.graph.fanned";
+const TOGGLES_KEY = "honk.graph.toggles";
+
+// How long the page waits before it asks for the graph again. The fast
+// poll lasts at most readingFor after the page opens, while honk reads the
+// dependencies, and at most refreshFor after a Refresh, while the readers run.
+const POLL = { early: 3_000, fast: 5_000, normal: 60_000, readingFor: 180_000, refreshFor: 120_000 };
+
+// A toast tells of a change, and can undo it for a short time.
+type Toast = { text: string; undo: GraphEdit[] };
+const TOAST_MS = 8_000;
+
+// A browser with storage off, or with a full quota, throws. The page then
+// keeps its state only until it closes.
+function readStore(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStore(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // The state stays in the page.
+  }
+}
 
 function loadFanned(): Set<string> {
   try {
-    const ids: unknown = JSON.parse(localStorage.getItem(FANNED_KEY) ?? "[]");
+    const ids: unknown = JSON.parse(readStore(FANNED_KEY) ?? "[]");
     return new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []);
   } catch {
     return new Set();
@@ -120,7 +178,14 @@ export default function GraphApp() {
 function GraphPage() {
   const [graph, setGraph] = useState<Graph>();
   const [error, setError] = useState<string>();
-  const [toggles, setToggles] = useState<Toggles>(defaultToggles);
+  // saveError is the error of the last edit. A poll does not clear it.
+  const [saveError, setSaveError] = useState<string>();
+  const [toast, setToast] = useState<Toast>();
+  const [refreshing, setRefreshing] = useState(false);
+  const [toggles, setToggles] = useState<Toggles>(() => parseToggles(readStore(TOGGLES_KEY)));
+  const graphRef = useRef(graph);
+  graphRef.current = graph;
+  const palette = useDark() ? dark : light;
   const [fanned, setFanned] = useState<Set<string>>(loadFanned);
   const [laid, setLaid] = useState<{ view: View; key: string; places?: Graph["edits"]["places"] } & Layout>();
   const laidRef = useRef(laid);
@@ -135,9 +200,17 @@ function GraphPage() {
   // an edit was sent or landed holds older edits, so the page drops it.
   const landed = useRef(0);
   const sending = useRef(0);
+  // started counts the edits that the page began, so a failed edit can tell
+  // that a newer one began after it.
+  const started = useRef(0);
+  const opened = useRef(Date.now());
+  const fastUntil = useRef(0);
+  const poke = useRef(() => {});
 
   // Before the first poll honk answers 503, so the page asks again soon.
   // The 503 holds the error of a failed poll, if there is one.
+  // Load gives the time to wait before the next poll. While honk reads the
+  // dependencies for the first time, the page asks again soon.
   const load = useCallback(async () => {
     const seq = landed.current;
     try {
@@ -145,60 +218,125 @@ function GraphPage() {
       if (res.status === 503) {
         const body = await res.json().catch(() => ({}));
         setError(body.error ? `honk cannot read GitHub: ${body.error}` : undefined);
-        return false;
+        return POLL.early;
       }
       if (!res.ok) throw new Error(await res.text());
       const g: Graph = await res.json();
-      if (seq !== landed.current || sending.current > 0) return true;
+      const now = Date.now();
+      const fast = (g.reading && now < opened.current + POLL.readingFor) || now < fastUntil.current;
+      const wait = fast ? POLL.fast : POLL.normal;
+      if (seq !== landed.current || sending.current > 0) return wait;
       setGraph(g);
       setError(undefined);
+      return wait;
     } catch (e) {
       setError(String(e));
     }
-    return true;
+    return POLL.normal;
   }, []);
 
+  // The page does not poll while its tab is hidden. It loads once when the
+  // tab shows again. Poke loads now, unless a load is under way.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>;
     let stop = false;
+    let paused = false;
+    let busy = false;
     const tick = async () => {
-      const polled = await load();
-      if (!stop) timer = setTimeout(tick, polled ? 60_000 : 3_000);
+      clearTimeout(timer);
+      if (document.visibilityState === "hidden") {
+        paused = true;
+        return;
+      }
+      busy = true;
+      const wait = await load();
+      busy = false;
+      if (!stop) timer = setTimeout(tick, wait);
     };
+    const onShow = () => {
+      if (paused && document.visibilityState === "visible") {
+        paused = false;
+        tick();
+      }
+    };
+    poke.current = () => {
+      if (!busy && !paused) tick();
+    };
+    document.addEventListener("visibilitychange", onShow);
     tick();
     return () => {
       stop = true;
       clearTimeout(timer);
+      poke.current = () => {};
+      document.removeEventListener("visibilitychange", onShow);
     };
   }, [load]);
 
-  // edit sends the edits in order, and stops at the first that fails. The
-  // page lays out once, after the last answer.
+  // Refresh asks honk to poll GitHub now, as the list page does. The
+  // readers then run in the background, so the page polls fast for a time.
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const res = await fetch("/api/prs?refresh=1");
+      if (!res.ok) throw new Error(await res.text());
+      fastUntil.current = Date.now() + POLL.refreshFor;
+      poke.current();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    writeStore(TOGGLES_KEY, JSON.stringify(toggles));
+  }, [toggles]);
+
+  // edit sends the edits in order, and stops at the first that fails. It
+  // gives the edits that landed. An edge edit shows at once. When a save
+  // fails, the page puts back the edits that the server holds. When another
+  // edit began or landed in the meantime, those are not known, so the page
+  // waits for the reload. The page lays out once, after the last answer.
   const edit = useCallback(async (...es: GraphEdit[]) => {
+    const before = graphRef.current?.edits;
+    const mine = ++started.current;
+    const from = landed.current;
+    const quick = es.every((e) => e.op !== "move" && e.op !== "reset_places");
+    if (quick) setGraph((g) => g && { ...g, edits: es.reduce(applyEdit, g.edits) });
     let edits: Edits | undefined;
-    let ok = true;
+    const done: GraphEdit[] = [];
     sending.current++;
     try {
       for (const e of es) {
         edits = await sendEdit(e);
         landed.current++;
+        done.push(e);
       }
-      setError(undefined);
+      setSaveError(undefined);
     } catch (err) {
-      ok = false;
-      setError(String(err));
+      setSaveError(`Cannot save the change: ${err instanceof Error ? err.message : err}`);
     } finally {
       sending.current--;
     }
-    if (edits) setGraph((g) => g && { ...g, edits });
-    return ok;
-  }, []);
+    const ok = done.length === es.length;
+    const alone = sending.current === 0 && started.current === mine && landed.current === from + done.length;
+    const back = ok ? edits : alone ? (edits ?? before) : undefined;
+    if (back) setGraph((g) => g && { ...g, edits: back });
+    if (!ok) load();
+    return { ok, done };
+  }, [load]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const id = setTimeout(() => setToast(undefined), TOAST_MS);
+    return () => clearTimeout(id);
+  }, [toast]);
 
   const fan = useCallback((id: string) => {
     setFanned((prev) => {
       const next = new Set(prev);
       if (!next.delete(id)) next.add(id);
-      localStorage.setItem(FANNED_KEY, JSON.stringify([...next]));
+      writeStore(FANNED_KEY, JSON.stringify([...next]));
       return next;
     });
   }, []);
@@ -210,7 +348,7 @@ function GraphPage() {
     setFanned((prev) => {
       const next = pruneFanned(prev, graph);
       if (next.size === prev.size) return prev;
-      localStorage.setItem(FANNED_KEY, JSON.stringify([...next]));
+      writeStore(FANNED_KEY, JSON.stringify([...next]));
       return next;
     });
   }, [graph]);
@@ -276,22 +414,67 @@ function GraphPage() {
 
   const focus = nodes.find((n) => n.selected)?.id;
 
+  const cycles = useMemo(() => (laid ? cycleEdges(laid.view) : new Set<string>()), [laid]);
+
+  // The nodes and edges that the selected node lights. The top card of a
+  // folded stack lights the edges of the stack. A lit edge lights its ends.
+  const near = useMemo(() => {
+    const ends = new Set<string>();
+    const lit = new Set<string>();
+    if (!laid || focus === undefined) return { ends, lit, nodes: ends };
+    ends.add(focus);
+    for (const s of laid.view.stacks) if (s.folded && s.members[0] === focus) ends.add(s.id);
+    const nodes = new Set(ends);
+    for (const e of laid.view.edges) {
+      if (!(ends.has(e.from) || ends.has(e.to) || e.members?.some((m) => ends.has(m.pr)))) continue;
+      lit.add(e.id);
+      [e.from, e.to, ...(e.members ?? []).map((m) => m.pr)].forEach((id) => nodes.add(id));
+    }
+    return { ends, lit, nodes };
+  }, [laid, focus]);
+
+  // A node that the selection does not reach fades a little. A card is near
+  // when its stack or box is, and a box or stack when one of its nodes is.
+  useEffect(() => {
+    if (!laid) return;
+    const parent = new Map(laid.nodes.map((n) => [n.id, n.parent]));
+    const shown = new Set(near.nodes);
+    for (const id of near.nodes) for (let p = parent.get(id); p !== undefined; p = parent.get(p)) shown.add(p);
+    const isNear = (id: string) => shown.has(id) || near.nodes.has(parent.get(id) ?? "");
+    setNodes((prev) =>
+      prev.map((n) => {
+        const cls = focus !== undefined && !isNear(n.id) ? "dim" : undefined;
+        return n.className === cls ? n : { ...n, className: cls };
+      }),
+    );
+  }, [laid, focus, near, setNodes]);
+
+  // Esc clears the selection, as a click on the empty canvas does.
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      setNodes((ns) => (ns.some((n) => n.selected) ? ns.map((n) => (n.selected ? { ...n, selected: false } : n)) : ns));
+      setEdges((es) => (es.some((e) => e.selected) ? es.map((e) => (e.selected ? { ...e, selected: false } : e)) : es));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [setNodes, setEdges]);
+
   useEffect(() => {
     if (!laid) return;
     const extra = new Set(laid.view.extra);
     const ports = new Map(laid.nodes.map((n) => [n.id, n.ports ?? {}]));
-    // The top card of a folded stack lights the edges of the stack.
-    const ends = new Set(focus === undefined ? [] : [focus]);
-    for (const s of laid.view.stacks) if (s.folded && s.members[0] === focus) ends.add(s.id);
     setEdges((prev) => {
       const selected = new Set(prev.filter((e) => e.selected).map((e) => e.id));
       return laid.view.edges.map((e): DepEdge => {
-        const lit = ends.has(e.from) || ends.has(e.to) || !!e.members?.some((m) => ends.has(m.pr));
+        const lit = near.lit.has(e.id);
+        const cycle = cycles.has(e.id);
         const cls = [
           e.kind,
           e.kind === "repo" && e.bumped && "bumped",
           e.kind === "body" && !e.waits && "mention",
           e.hidden && "hidden",
+          cycle && "cycle",
           lit && "lit",
           focus && !lit && "dim",
         ]
@@ -310,24 +493,46 @@ function GraphPage() {
           selected: selected.has(e.id),
           deletable: !e.hidden && e.kind !== "stack",
           zIndex: lit ? 1 : 0,
-          markerEnd: { type: MarkerType.ArrowClosed, color: e.bumped && e.kind === "repo" ? bumpedColor : colors[e.kind], width: 16, height: 16 },
-          data: { edge: e, route, extra },
+          markerEnd: {
+            type: MarkerType.ArrowClosed,
+            color: cycle ? palette.cycle : e.bumped && e.kind === "repo" ? palette.bumped : palette[e.kind],
+            width: 16,
+            height: 16,
+          },
+          data: { edge: e, route, extra, cycle, dim: !!focus && !lit },
         };
       });
     });
-  }, [laid, focus, setEdges]);
+  }, [laid, focus, near, cycles, palette, setEdges]);
 
-  const removeEdge = useCallback((e: ViewEdge) => edit(...removeEdits(e)), [edit]);
+  // removeEdges hides the auto edges and deletes the manual ones. A toast
+  // can undo it through the same edits.
+  const removeEdges = useCallback(
+    async (list: ViewEdge[]) => {
+      const es = list.flatMap(removeEdits);
+      if (es.length === 0) return;
+      const { ok, done } = await edit(...es);
+      if (done.length === 0) return;
+      const manual = list.every((e) => e.kind === "manual");
+      const what = list.length === 1 ? "Edge" : `${list.length} edges`;
+      // A remove that partly failed can undo the part that landed. The error shows above.
+      const text = ok ? `${what} ${manual ? "removed" : "hidden"}` : `${done.length} of ${es.length} changes saved`;
+      setToast({ text, undo: undoEdits(done) });
+    },
+    [edit],
+  );
+
+  const removeEdge = useCallback((e: ViewEdge) => removeEdges([e]), [removeEdges]);
 
   const unhide = useCallback((e: ViewEdge) => edit(...unhideEdits(e)), [edit]);
 
   // The page changes edges only through the server, so React Flow removes nothing itself.
   const onBeforeDelete: OnBeforeDelete<GraphNode, DepEdge> = useCallback(
     async ({ edges }) => {
-      for (const e of edges) if (e.data) await removeEdge(e.data.edge);
+      await removeEdges(edges.flatMap((e) => (e.data ? [e.data.edge] : [])));
       return false;
     },
-    [removeEdge],
+    [removeEdges],
   );
 
   const isValidConnection = useCallback(
@@ -377,11 +582,11 @@ function GraphPage() {
       pileDrag.current = { cards: new Map(), stacks: new Map() };
       const ids = pileMoves(start, moved.map((n) => ({ id: n.id }))).map((m) => m.id);
       const nodes = ids.map((id) => getNode(id)).filter((n) => n !== undefined);
-      const ok = await edit(
+      const res = await edit(
         ...nodes.map((n): GraphEdit => ({ op: "move", id: n.id, parent: n.parentId ?? "", x: n.position.x, y: n.position.y })),
       );
       // A new layout object makes the nodes go back to their laid places.
-      if (!ok) setLaid((l) => l && { ...l });
+      if (!res.ok) setLaid((l) => l && { ...l });
     },
     [edit, getNode],
   );
@@ -395,6 +600,7 @@ function GraphPage() {
   const selectedEdge = edges.find((e) => e.selected)?.data?.edge;
   const noEdges = laid !== undefined && laid.view.edges.every((e) => e.hidden);
   const noDeps = graph !== undefined && graph.edges.length === 0 && graph.edits.manual.length === 0;
+  const setToggle = <K extends keyof Toggles>(k: K, v: Toggles[K]) => setToggles((t) => ({ ...t, [k]: v }));
 
   return (
     <div className="graph-page">
@@ -402,12 +608,12 @@ function GraphPage() {
         <h1>🪿 honk</h1>
         {graph && <span className="me">@{graph.me}</span>}
         <a className="nav" href="/">
-          List
+          ← PRs
         </a>
         <div className="tools">
           <label>
             Show
-            <select value={toggles.scope} onChange={(e) => setToggles({ ...toggles, scope: e.target.value as Scope })}>
+            <select value={toggles.scope} onChange={(e) => setToggle("scope", e.target.value as Scope)}>
               <option value="linked">PRs linked to other PRs</option>
               <option value="mine">Your PRs</option>
               <option value="reach">Your PRs and what they reach</option>
@@ -418,7 +624,7 @@ function GraphPage() {
             Edges
             <select
               value={toggles.mapping}
-              onChange={(e) => setToggles({ ...toggles, mapping: e.target.value as Mapping })}
+              onChange={(e) => setToggle("mapping", e.target.value as Mapping)}
             >
               <option value="repo">Repo box only</option>
               <option value="exact">Exact</option>
@@ -429,7 +635,7 @@ function GraphPage() {
             <input
               type="checkbox"
               checked={toggles.showHidden}
-              onChange={(e) => setToggles({ ...toggles, showHidden: e.target.checked })}
+              onChange={(e) => setToggle("showHidden", e.target.checked)}
             />
             Show hidden
           </label>
@@ -437,7 +643,7 @@ function GraphPage() {
             <input
               type="checkbox"
               checked={toggles.showIdle}
-              onChange={(e) => setToggles({ ...toggles, showIdle: e.target.checked })}
+              onChange={(e) => setToggle("showIdle", e.target.checked)}
             />
             Show idle
           </label>
@@ -446,7 +652,7 @@ function GraphPage() {
               <input
                 type="checkbox"
                 checked={toggles.repoDeps}
-                onChange={(e) => setToggles({ ...toggles, repoDeps: e.target.checked })}
+                onChange={(e) => setToggle("repoDeps", e.target.checked)}
               />
               Show repo deps
             </label>
@@ -455,21 +661,33 @@ function GraphPage() {
             <input
               type="checkbox"
               checked={toggles.mentions}
-              onChange={(e) => setToggles({ ...toggles, mentions: e.target.checked })}
+              onChange={(e) => setToggle("mentions", e.target.checked)}
             />
             Show mentions
           </label>
           <button onClick={resetLayout} disabled={!graph}>
             Reset layout
           </button>
+          <button onClick={refresh} disabled={refreshing}>
+            {refreshing ? "Checking…" : "Refresh"}
+          </button>
         </div>
       </header>
       {error && <p className="error">{error}</p>}
+      {saveError && (
+        <p className="error">
+          {saveError}{" "}
+          <button className="link" onClick={() => setSaveError(undefined)}>
+            Dismiss
+          </button>
+        </p>
+      )}
       {!graph && !error && <p className="none">Checking GitHub…</p>}
       {graph && (
         <FanContext.Provider value={fan}>
         <UnhideContext.Provider value={unhide}>
           <div className={`canvas${connecting ? " connecting" : ""}`}>
+            {/* React Flow 13 follows the system color scheme by itself: it has no colorMode="system". */}
             <ReactFlow
               nodes={nodes}
               edges={edges}
@@ -501,12 +719,13 @@ function GraphPage() {
                     ...(toggles.mentions ? ["mention" as const] : []),
                     "manual",
                     ...(laid?.view.stacks.some((s) => !s.folded) ? ["stack" as const] : []),
+                    ...(cycles.size > 0 ? ["cycle" as const] : []),
                   ] as const
                 ).map(
                   (k: LegendKey) => (
                     <span key={k} className={k}>
-                      <svg width="28" height="8">
-                        <line x1="0" y1="4" x2="28" y2="4" />
+                      <svg width="36" height="8">
+                        <line x1="1" y1="4" x2="35" y2="4" />
                       </svg>
                       {legendNames[k] ?? kindNames[k as ViewEdge["kind"]]}
                     </span>
@@ -514,8 +733,8 @@ function GraphPage() {
                 )}
                 {toggles.showHidden && (
                   <span className="hidden">
-                    <svg width="28" height="8">
-                      <line x1="0" y1="4" x2="28" y2="4" />
+                    <svg width="36" height="8">
+                      <line x1="1" y1="4" x2="35" y2="4" />
                     </svg>
                     hidden
                   </span>
@@ -527,6 +746,7 @@ function GraphPage() {
                     {kindNames[selectedEdge.kind]} edge{selectedEdge.kind === "body" && !selectedEdge.waits && ", mention"}:{" "}
                     {selectedEdge.from} → {selectedEdge.to}
                   </div>
+                  {cycles.has(selectedEdge.id) && <div className="cycle-note">This edge closes a cycle: merge order is unclear.</div>}
                   {selectedEdge.quote && <blockquote className="quote">{selectedEdge.quote}</blockquote>}
                   {selectedEdge.under?.map((u) => (
                     <div key={u.id} className="muted">
@@ -557,7 +777,27 @@ function GraphPage() {
                   )}
                 </Panel>
               )}
-              {noEdges && (
+              {graph.reading && (
+                <Panel position="top-center" className="none reading">
+                  Reading dependencies…
+                </Panel>
+              )}
+              {toast && (
+                <Panel position="bottom-center" className="toast" role="status">
+                  {toast.text} ·{" "}
+                  <button
+                    className="link"
+                    onClick={() => {
+                      const undo = toast.undo;
+                      setToast(undefined);
+                      edit(...undo);
+                    }}
+                  >
+                    Undo
+                  </button>
+                </Panel>
+              )}
+              {noEdges && !graph.reading && (
                 <Panel position="top-center" className="none">
                   {noDeps
                     ? "No dependencies found in go.mod or PR bodies. Drag from a handle to draw one."

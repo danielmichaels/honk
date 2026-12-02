@@ -54,6 +54,8 @@ export type Graph = {
   prs: PRNode[];
   edges: AutoEdge[];
   edits: Edits;
+  // reading is true until honk has read the dependencies once since it started.
+  reading?: boolean;
 };
 
 // The body of POST /api/graph/edits. It matches GraphEdit in graph.go.

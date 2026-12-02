@@ -19,7 +19,9 @@ export type RepoBoxNode = Node<{ name: string } & Ports, "repo">;
 export type CardNode = Node<{ pr: PRNode } & Ports, "pr">;
 export type StackBoxNode = Node<{ stack: StackView } & Ports, "stack">;
 // extra holds the IDs of the nodes that show only for a hidden edge.
-export type DepEdge = Edge<{ edge: ViewEdge; route?: Route; extra: ReadonlySet<string> }, "dep">;
+// cycle is true for an edge that closes a cycle. dim is true for an edge
+// that the selection does not reach, so its label fades with it.
+export type DepEdge = Edge<{ edge: ViewEdge; route?: Route; extra: ReadonlySet<string>; cycle?: boolean; dim?: boolean }, "dep">;
 
 export const UnhideContext = createContext<(e: ViewEdge) => void>(() => {});
 // FanContext fans a folded stack, or folds a fanned one.
@@ -162,26 +164,29 @@ export function DepEdgeView(p: EdgeProps<DepEdge>) {
   }
   const extra = p.data?.extra ?? new Set<string>();
   const note = e ? noteOf(e, extra) : "";
+  const cycle = !!p.data?.cycle;
+  // The tooltip of the edge and its label: the cycle, the sentence of a body
+  // edge, the PRs of a pile with their titles, or the pins of a box edge.
+  const tip = [
+    cycle && "cycle: merge order is unclear",
+    e?.quote && `“${e.quote}”`,
+    e?.tip,
+    e?.members && pinsOf(e, extra),
+  ]
+    .filter(Boolean)
+    .join("\n");
   return (
     <>
-      {e?.quote || e?.members ? (
-        <g>
-          <title>{e.quote ? `“${e.quote}”` : pinsOf(e, extra)}</title>
-          <BaseEdge path={path} markerEnd={p.markerEnd} interactionWidth={14} />
-        </g>
-      ) : (
+      <g>
+        {tip && <title>{tip}</title>}
         <BaseEdge path={path} markerEnd={p.markerEnd} interactionWidth={14} />
-      )}
+      </g>
       {note && (
         <EdgeLabelRenderer>
           <div
-            className={`edge-note nodrag nopan ${e?.kind ?? ""}${e?.bumped ? " bumped" : ""}`}
+            className={`edge-note nodrag nopan ${e?.kind ?? ""}${e?.bumped ? " bumped" : ""}${cycle ? " cycle" : ""}${p.data?.dim ? " dim" : ""}`}
             style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px)` }}
-            title={
-              e?.under
-                ? e.under.map((u) => `${u.from} → ${u.to}`).join("\n")
-                : e && pinsOf(e, extra)
-            }
+            title={tip || undefined}
           >
             {note}
           </div>
