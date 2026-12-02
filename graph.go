@@ -22,6 +22,7 @@ import (
 // graphInput is what the menubar holds when the page asks for the graph.
 type graphInput struct {
 	Snap *Snapshot // nil before the first poll
+	Err  error     // the error of the last poll, or nil
 	Deps DepGraph  // already filtered by org
 	Opt  Options
 	Now  time.Time

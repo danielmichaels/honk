@@ -10,6 +10,13 @@ const honk = process.env.HONK_URL;
 // another site still fails.
 export default defineConfig({
   plugins: [react()],
+  build: {
+    // ELK alone is about 1.5 MB.
+    chunkSizeWarningLimit: 2000,
+    rolldownOptions: {
+      input: { index: "index.html", graph: "graph.html" },
+    },
+  },
   server: {
     proxy: honk
       ? {

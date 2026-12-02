@@ -34,7 +34,7 @@ type tray struct {
 	status  *systray.MenuItem
 	mute    *systray.MenuItem
 	refresh chan struct{}
-	uiURL   string // empty until the first click on Open UI
+	uiURL   string // empty until the first click on Open UI or Open Graph
 
 	// The web UI reads the result of the last poll, so it shows what the menu shows.
 	snap    *Snapshot
@@ -81,6 +81,7 @@ func (t *tray) onReady() {
 	t.status = systray.AddMenuItem("Starting…", "")
 	t.status.Disable()
 	openUI := systray.AddMenuItem("Open UI", "Show your PRs in the browser")
+	openGraph := systray.AddMenuItem("Open Graph", "Show how your PRs depend on each other")
 	refresh := systray.AddMenuItem("Refresh now", "Poll GitHub now")
 	t.mute = systray.AddMenuItemCheckbox("Mute", "No sounds and no notifications", t.state.Muted)
 	t.buildSettings()
@@ -90,7 +91,9 @@ func (t *tray) onReady() {
 		for {
 			select {
 			case <-openUI.ClickedCh:
-				t.openUI()
+				t.openUI("")
+			case <-openGraph.ClickedCh:
+				t.openUI("graph")
 			case <-refresh.ClickedCh:
 				t.poke()
 			case <-t.mute.ClickedCh:
@@ -114,8 +117,9 @@ func (t *tray) onReady() {
 	go t.loop()
 }
 
-// openUI starts the web UI server on the first click, then opens it.
-func (t *tray) openUI() {
+// openUI starts the web UI server on the first click, then opens the page
+// at path. Both pages share the server, so they share one origin.
+func (t *tray) openUI(path string) {
 	if t.uiURL == "" {
 		u, err := startUI(t.prList, t.graphInput, newEdgeStore(edgesPath()))
 		if err != nil {
@@ -124,7 +128,7 @@ func (t *tray) openUI() {
 		}
 		t.uiURL = u
 	}
-	openBrowser(t.uiURL)
+	openBrowser(t.uiURL + path)
 }
 
 // prList is the PR list of the last poll. With refresh, it polls now and waits.
@@ -158,9 +162,9 @@ func (t *tray) prList(ctx context.Context, includeIdle, refresh bool) (PRList, e
 // dependency graph. It does not poll.
 func (t *tray) graphInput() graphInput {
 	t.mu.Lock()
-	snap, opt := t.snap, t.settings.Options()
+	snap, pollErr, opt := t.snap, t.pollErr, t.settings.Options()
 	t.mu.Unlock()
-	return graphInput{Snap: snap, Deps: t.depGraph(), Opt: opt, Now: time.Now()}
+	return graphInput{Snap: snap, Err: pollErr, Deps: t.depGraph(), Opt: opt, Now: time.Now()}
 }
 
 func (t *tray) poke() {

@@ -47,6 +47,12 @@ func uiHandler(host string, src prSource, graph graphSource, edits *edgeStore) h
 	dist, _ := fs.Sub(webDist, "web/dist")
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(dist))
+	// The file server has no fallback, so the graph page needs its own route.
+	graphPage := func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, dist, "graph.html")
+	}
+	mux.HandleFunc("GET /graph", graphPage)
+	mux.HandleFunc("GET /graph/{$}", graphPage)
 	mux.HandleFunc("GET /api/prs", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		out, err := src(r.Context(), q.Get("idle") == "1", q.Get("refresh") == "1")
@@ -61,7 +67,14 @@ func uiHandler(host string, src prSource, graph graphSource, edits *edgeStore) h
 	mux.HandleFunc("GET /api/graph", func(w http.ResponseWriter, r *http.Request) {
 		in := graph()
 		if in.Snap == nil {
-			http.Error(w, "honk did not poll GitHub yet", http.StatusServiceUnavailable)
+			// The page waits while the error is empty, and shows it when not.
+			msg := ""
+			if in.Err != nil {
+				msg = in.Err.Error()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(map[string]string{"error": msg})
 			return
 		}
 		g := buildGraph(in)

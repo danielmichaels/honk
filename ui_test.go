@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,27 @@ func TestUIRefusesOtherHosts(t *testing.T) {
 		h.ServeHTTP(w, r)
 		if w.Code != want {
 			t.Errorf("host %s: status %d, want %d", host, w.Code, want)
+		}
+	}
+}
+
+func TestUIServesGraphPage(t *testing.T) {
+	h := uiHandler(testHost, nil, nil, testStore(t))
+	want, err := webDist.ReadFile("web/dist/graph.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/graph", "/graph/"} {
+		w := do(t, h, "GET", path, "", nil)
+		if w.Code != http.StatusOK {
+			t.Errorf("GET %s: status %d, want %d", path, w.Code, http.StatusOK)
+			continue
+		}
+		if w.Body.String() != string(want) {
+			t.Errorf("GET %s does not give graph.html:\n%s", path, w.Body)
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Errorf("GET %s: Content-Type %q, want text/html", path, ct)
 		}
 	}
 }
@@ -219,9 +241,33 @@ func TestGraphDropsStaleEdges(t *testing.T) {
 }
 
 func TestGraphBeforePoll(t *testing.T) {
-	h := uiHandler(testHost, nil, func() graphInput { return graphInput{} }, testStore(t))
-	if w := do(t, h, "GET", "/api/graph", "", nil); w.Code != http.StatusServiceUnavailable {
-		t.Errorf("status %d, want 503", w.Code)
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, ""},
+		{errors.New("bad credentials"), "bad credentials"},
+	} {
+		h := uiHandler(testHost, nil, func() graphInput { return graphInput{Err: tc.err} }, testStore(t))
+		w := do(t, h, "GET", "/api/graph", "", nil)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("status %d, want 503", w.Code)
+		}
+		var body struct{ Error string }
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Error != tc.want {
+			t.Errorf("body %q, want error %q", w.Body, tc.want)
+		}
+	}
+}
+
+func TestGraphKeepsSnapshotAfterFailedPoll(t *testing.T) {
+	h := uiHandler(testHost, nil, func() graphInput {
+		in := graphFixture()
+		in.Err = errors.New("timeout")
+		return in
+	}, testStore(t))
+	if w := do(t, h, "GET", "/api/graph", "", nil); w.Code != http.StatusOK {
+		t.Errorf("status %d, want 200", w.Code)
 	}
 }
 

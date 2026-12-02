@@ -1,0 +1,337 @@
+:root {
+  color-scheme: light dark;
+  font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --muted: #888;
+  --line: color-mix(in srgb, currentColor 12%, transparent);
+  --repo: #868e96;
+  --exact: #1c7ed6;
+  --manual: #ae3ec9;
+}
+
+body {
+  margin: 0;
+}
+
+.graph-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--line);
+}
+
+h1 {
+  margin: 0;
+  font-size: 24px;
+}
+
+.me,
+.nav {
+  color: var(--muted);
+}
+
+.nav:hover {
+  color: inherit;
+}
+
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-left: auto;
+  font-size: 13px;
+}
+
+.tools label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.none,
+.muted {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.graph-page > .none,
+.error {
+  padding: 0 24px;
+}
+
+.error {
+  color: #c92a2a;
+  white-space: pre-wrap;
+}
+
+.canvas {
+  flex: 1;
+  min-height: 0;
+}
+
+/* Nodes */
+
+.react-flow__node-repo,
+.react-flow__node-pr {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.repo-box {
+  height: 100%;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 3%, Canvas);
+}
+
+.repo-head {
+  position: relative;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.card {
+  position: relative;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  font-size: 13px;
+}
+
+.card.reached {
+  border-style: dashed;
+}
+
+.react-flow__node.selected .repo-box,
+.react-flow__node.selected .card {
+  border-color: var(--exact);
+  box-shadow: 0 0 0 1px var(--exact);
+}
+
+.card-top {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+
+.card .num {
+  color: var(--muted);
+}
+
+.card .title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card .open {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.card .open:hover {
+  color: inherit;
+}
+
+.card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.card .action {
+  font-weight: 600;
+  color: CanvasText;
+}
+
+.card .reason {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ci {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.ci.success {
+  background: #2f9e44;
+}
+
+.ci.failure,
+.ci.error {
+  background: #e03131;
+}
+
+.ci.pending,
+.ci.expected {
+  background: #f08c00;
+}
+
+.tag {
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+/* Handles: shown on hover. While a drag is on, a card's target handle covers
+   the card, and a box's covers its header, so a drop anywhere there connects. */
+
+.react-flow__handle {
+  width: 12px;
+  height: 12px;
+  border: 2px solid Canvas;
+  background: var(--muted);
+  opacity: 0;
+}
+
+.react-flow__node:hover .react-flow__handle,
+.connecting .react-flow__handle {
+  opacity: 1;
+}
+
+.connecting .react-flow__handle.target {
+  inset: 0;
+  width: auto;
+  height: auto;
+  transform: none;
+  border-radius: inherit;
+  opacity: 0;
+}
+
+.connecting .react-flow__handle.target.connectingto.valid {
+  opacity: 0.15;
+  background: var(--exact);
+}
+
+/* Edges */
+
+.react-flow__edge .react-flow__edge-path {
+  stroke-width: 1.5;
+}
+
+.react-flow__edge.repo .react-flow__edge-path {
+  stroke: var(--repo);
+  stroke-width: 2.5;
+}
+
+.react-flow__edge.exact .react-flow__edge-path {
+  stroke: var(--exact);
+}
+
+.react-flow__edge.likely .react-flow__edge-path {
+  stroke: var(--exact);
+  stroke-dasharray: 6 4;
+}
+
+.react-flow__edge.manual .react-flow__edge-path {
+  stroke: var(--manual);
+}
+
+.react-flow__edge.hidden {
+  opacity: 0.4;
+}
+
+.react-flow__edge.hidden .react-flow__edge-path {
+  stroke-dasharray: 1 4;
+  stroke-linecap: round;
+}
+
+.react-flow__edge.dim {
+  opacity: 0.2;
+}
+
+.react-flow__edge.lit .react-flow__edge-path,
+.react-flow__edge.selected .react-flow__edge-path {
+  stroke-width: 3;
+}
+
+.unhide {
+  position: absolute;
+  pointer-events: all;
+  font-size: 11px;
+}
+
+/* Panels */
+
+.legend,
+.edge-info {
+  display: flex;
+  gap: 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: Canvas;
+  font-size: 12px;
+}
+
+.legend span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legend line {
+  stroke-width: 2;
+}
+
+.legend .repo line {
+  stroke: var(--repo);
+  stroke-width: 3;
+}
+
+.legend .exact line {
+  stroke: var(--exact);
+}
+
+.legend .likely line {
+  stroke: var(--exact);
+  stroke-dasharray: 5 3;
+}
+
+.legend .manual line {
+  stroke: var(--manual);
+}
+
+.legend .hidden line {
+  stroke: var(--repo);
+  stroke-dasharray: 1 3;
+  stroke-linecap: round;
+  opacity: 0.6;
+}
+
+.edge-info {
+  flex-direction: column;
+  gap: 6px;
+  max-width: 360px;
+}
+
+.edge-info button {
+  align-self: flex-start;
+}
