@@ -17,7 +17,6 @@ import (
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
-	"golang.org/x/mod/semver"
 )
 
 // The dependency reader finds PRs that wait on other PRs. A PR's go.mod pins
@@ -33,6 +32,10 @@ type Dep struct {
 	// Indirect marks a dep of a dep. It makes no edge, but it counts at the
 	// base, so a dep that turns direct at the same version is not a bump.
 	Indirect bool `json:"indirect,omitempty"`
+	// Submodule is the path of the git submodule whose commit pins the dep.
+	Submodule string `json:"submodule,omitempty"`
+	Local     string `json:"-"` // the folder of a replace to a local path
+	Dir       string `json:"-"` // the module's folder in the submodule's repo
 }
 
 // Manifest is what a parser gets from one manifest file.
@@ -62,11 +65,16 @@ func (goModParser) Parse(data []byte) (Manifest, error) {
 	}
 	for _, r := range f.Require {
 		v := r.Mod
-		// A replace to a local path has no version, and honk does not follow it.
-		if rep := findReplace(f.Replace, v); rep != nil && rep.New.Version != "" {
-			v = rep.New
+		var local string
+		// A replace to a local path has no version. It keeps the required version.
+		if rep := findReplace(f.Replace, v); rep != nil {
+			if rep.New.Version != "" {
+				v = rep.New
+			} else {
+				local = rep.New.Path
+			}
 		}
-		m.Deps = append(m.Deps, Dep{Module: v.Path, Version: v.Version, SHA: pinSHA(v.Version), Indirect: r.Indirect})
+		m.Deps = append(m.Deps, Dep{Module: v.Path, Version: v.Version, SHA: pinSHA(v.Version), Indirect: r.Indirect, Local: local})
 	}
 	return m, nil
 }
@@ -202,26 +210,27 @@ type pullRef struct {
 	Open   bool
 }
 
-// fileAt is a commit of a repo to read a file at.
+// fileAt is a git object of a repo to read.
 type fileAt struct {
 	Repo string
 	OID  string
-	PR   string // the URL of the PR that the commit is the head or base of, for logs
+	PR   string // the URL of the PR that the object is in, for logs
 }
 
-// fileResult is one file at one commit.
+// fileResult is the text of one blob.
 type fileResult struct {
-	Text    string
-	Missing bool
-	Err     error
+	Text string
+	Err  error
 }
 
 // depFetcher is the part of GitHub that the reader uses. Tests use a fake.
 type depFetcher interface {
-	// readFiles reads the file at path at each commit. The result maps an OID
-	// to the file. After an error, the result still holds the commits that it
-	// could read, and a commit that is not in it failed.
-	readFiles(ctx context.Context, path string, at []fileAt) (map[string]fileResult, error)
+	// readTrees lists the entries of trees. The OID of a commit gives its root
+	// tree. The result maps an OID to the entries. After an error, the result
+	// still holds the trees that it could read, and a tree that is not in it failed.
+	readTrees(ctx context.Context, at []fileAt) (map[string]treeResult, error)
+	// readBlobs reads blobs by OID, with the same rules as readTrees.
+	readBlobs(ctx context.Context, at []fileAt) (map[string]fileResult, error)
 	// commitPulls lists the PRs that hold a commit, open and closed.
 	commitPulls(ctx context.Context, repo, sha string) ([]pullRef, error)
 	// pullCards gets the card fields of PRs.
@@ -253,8 +262,9 @@ const depRetry = 10 * time.Minute
 
 type manifestEntry struct {
 	Manifest
-	failed  bool
-	retryAt time.Time // zero means honk never reads the file again
+	submodules map[string]string // path → url, for a .gitmodules file
+	failed     bool
+	retryAt    time.Time // zero means honk never reads the file again
 }
 
 type pullsEntry struct {
@@ -276,8 +286,10 @@ type DepReader struct {
 	running atomic.Bool
 
 	mu        sync.Mutex
-	manifests map[string]manifestEntry // commit OID + ":" + file name, for the head and the base of each PR
-	modRepos  map[string]string        // lower-case module path → repo, from the module line of each manifest
+	listings  map[string]listing       // commit OID, for the head and the base of each PR
+	trees     map[string][]treeEntry   // tree OID, or commit OID for its root tree
+	manifests map[string]manifestEntry // blob OID + ":" + file name
+	modRepos  map[string]modHome       // lower-case module path, from the module line of each manifest
 	pulls     map[string]pullsEntry    // lower-case repo + "@" + SHA
 	files     map[string]filesEntry    // head SHA of one of your PRs in a dependency repo
 	prs       []PR                     // the PRs of the last snapshot
@@ -290,8 +302,10 @@ func NewDepReader() *DepReader {
 	return &DepReader{
 		parsers:   []manifestParser{goModParser{}},
 		now:       time.Now,
+		listings:  map[string]listing{},
+		trees:     map[string][]treeEntry{},
 		manifests: map[string]manifestEntry{},
-		modRepos:  map[string]string{},
+		modRepos:  map[string]modHome{},
 		pulls:     map[string]pullsEntry{},
 		files:     map[string]filesEntry{},
 		reached:   map[string]PR{},
@@ -313,7 +327,11 @@ func (r *DepReader) Run(ctx context.Context, f depFetcher, snap *Snapshot, orgs 
 	defer r.running.Store(false)
 
 	prs := snapshotPRs(snap)
+	r.readListings(ctx, f, prs)
 	r.readManifests(ctx, f, prs)
+	r.mu.Lock()
+	r.learn(prs)
+	r.mu.Unlock()
 	r.readPulls(ctx, f, prs, orgs)
 	r.readFileLists(ctx, f, prs, snap.Mine, orgs)
 
@@ -348,9 +366,19 @@ func (r *DepReader) prune(prs, mine []PR) {
 	used := map[string]bool{"files": true}
 	depRepos := map[string]bool{}
 	for _, p := range prs {
-		for _, parser := range r.parsers {
-			used[manifestKey(p.HeadOID, parser.File())] = true
-			used[manifestKey(p.BaseOID, parser.File())] = true
+		for _, oid := range []string{p.HeadOID, p.BaseOID} {
+			used["listing:"+oid] = true
+			used[manifestKey(oid, "tree")] = true
+			l := r.listings[oid]
+			for _, t := range l.trees {
+				used["tree:"+t] = true
+			}
+			for _, mf := range l.files {
+				used[manifestKey(mf.OID, mf.File)] = true
+			}
+			if l.modules != "" {
+				used[manifestKey(l.modules, gitmodulesFile)] = true
+			}
 		}
 		for _, pn := range r.pins(p) {
 			used[pullsKey(pn.repo, pn.SHA)] = true
@@ -360,6 +388,16 @@ func (r *DepReader) prune(prs, mine []PR) {
 	for _, m := range mine {
 		if depRepos[strings.ToLower(m.Repo)] {
 			used[m.HeadOID] = true
+		}
+	}
+	for k := range r.listings {
+		if !used["listing:"+k] {
+			delete(r.listings, k)
+		}
+	}
+	for k := range r.trees {
+		if !used["tree:"+k] {
+			delete(r.trees, k)
 		}
 	}
 	for k := range r.manifests {
@@ -395,87 +433,109 @@ func (r *DepReader) warnOnce(key, msg string, args ...any) {
 
 func manifestKey(oid, file string) string { return oid + ":" + file }
 
+// readManifests reads the manifests and the .gitmodules files that the
+// walks found and that it did not read yet, in one batched call. A blob is
+// kept by its OID, so a manifest that the head and the base share is read once.
 func (r *DepReader) readManifests(ctx context.Context, f depFetcher, prs []PR) {
 	now := r.now()
-	for _, parser := range r.parsers {
-		file := parser.File()
-		var todo []fileAt
-		oids := map[string]bool{}
-		r.mu.Lock()
-		for _, p := range prs {
-			for _, oid := range []string{p.HeadOID, p.BaseOID} {
-				if oid == "" || oids[oid] {
-					continue
-				}
-				e, ok := r.manifests[manifestKey(oid, file)]
-				if !ok || (e.failed && !e.retryAt.IsZero() && !now.Before(e.retryAt)) {
-					oids[oid] = true
-					todo = append(todo, fileAt{Repo: p.Repo, OID: oid, PR: p.URL})
-				}
-			}
+	type want struct {
+		at   fileAt
+		file string
+	}
+	var todo []want
+	r.mu.Lock()
+	seen := map[string]bool{}
+	ask := func(p PR, oid, file string) {
+		k := manifestKey(oid, file)
+		if seen[k] {
+			return
 		}
-		r.mu.Unlock()
-		if len(todo) == 0 {
-			continue
+		seen[k] = true
+		e, ok := r.manifests[k]
+		if !ok || (e.failed && !e.retryAt.IsZero() && !now.Before(e.retryAt)) {
+			todo = append(todo, want{fileAt{Repo: p.Repo, OID: oid, PR: p.URL}, file})
 		}
-
-		files, err := f.readFiles(ctx, file, todo)
-		r.mu.Lock()
-		var failed []fileAt
-		for _, at := range todo {
-			k := manifestKey(at.OID, file)
-			res, ok := files[at.OID]
-			if !ok {
-				failed = append(failed, at)
-				r.manifests[k] = manifestEntry{failed: true, retryAt: now.Add(depRetry)}
+	}
+	for _, p := range prs {
+		for _, oid := range []string{p.HeadOID, p.BaseOID} {
+			l, ok := r.listings[oid]
+			if oid == "" || !ok || l.failed {
 				continue
 			}
-			delete(r.warned, k)
-			r.manifests[k] = r.parseOne(parser, at, res)
-		}
-		if len(failed) > 0 {
-			fresh := false
-			for _, at := range failed {
-				k := manifestKey(at.OID, file)
-				fresh = fresh || !r.warned[k]
-				r.warned[k] = true
+			for _, mf := range l.files {
+				ask(p, mf.OID, mf.File)
 			}
-			if fresh {
-				slog.Warn("read manifests", "file", file, "commits", len(failed), "err", err)
+			if l.modules != "" {
+				ask(p, l.modules, gitmodulesFile)
 			}
 		}
-		r.mu.Unlock()
+	}
+	r.mu.Unlock()
+	if len(todo) == 0 {
+		return
+	}
+
+	ats := make([]fileAt, 0, len(todo))
+	for _, w := range todo {
+		ats = append(ats, w.at)
+	}
+	files, err := f.readBlobs(ctx, ats)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fresh, failed := false, 0
+	for _, w := range todo {
+		k := manifestKey(w.at.OID, w.file)
+		res, ok := files[w.at.OID]
+		if !ok {
+			failed++
+			fresh = fresh || !r.warned[k]
+			r.warned[k] = true
+			r.manifests[k] = manifestEntry{failed: true, retryAt: now.Add(depRetry)}
+			continue
+		}
+		delete(r.warned, k)
+		r.manifests[k] = r.parseOne(w.file, w.at, res)
+	}
+	if fresh {
+		slog.Warn("read manifests", "files", failed, "err", err)
 	}
 }
 
-// parseOne parses one file. Its caller holds r.mu.
-func (r *DepReader) parseOne(parser manifestParser, at fileAt, res fileResult) manifestEntry {
-	switch {
-	case res.Missing:
-		return manifestEntry{}
-	case res.Err != nil:
-		slog.Warn("read manifest", "pr", at.PR, "oid", at.OID, "file", parser.File(), "err", res.Err)
+// parseOne parses one file.
+func (r *DepReader) parseOne(file string, at fileAt, res fileResult) manifestEntry {
+	if res.Err != nil {
+		slog.Warn("read manifest", "pr", at.PR, "oid", at.OID, "file", file, "err", res.Err)
 		return manifestEntry{failed: true}
 	}
-	m, err := parser.Parse([]byte(res.Text))
+	if file == gitmodulesFile {
+		return manifestEntry{submodules: parseGitmodules(res.Text)}
+	}
+	m, err := r.parser(file).Parse([]byte(res.Text))
 	if err != nil {
-		slog.Warn("parse manifest", "pr", at.PR, "oid", at.OID, "file", parser.File(), "err", err)
+		slog.Warn("parse manifest", "pr", at.PR, "oid", at.OID, "file", file, "err", err)
 		return manifestEntry{failed: true}
-	}
-	if m.Module != "" {
-		r.modRepos[strings.ToLower(m.Module)] = at.Repo
 	}
 	return manifestEntry{Manifest: m}
 }
 
+// modHome is where a module line was found.
+type modHome struct {
+	repo string
+	dir  string // the folder of the manifest, as "go/cp-shared/"
+}
+
 // locate maps a module path to its repo and to the module's folder in that
 // repo. A module line that honk read wins over the path, because a module
-// can name a repo that does not exist. Its caller holds r.mu.
+// can name a repo that does not exist, and its manifest's folder is the
+// module's folder. Its caller holds r.mu.
 func (r *DepReader) locate(mod string) (repo, dir string) {
 	p := strings.ToLower(mod)
 	for {
-		if repo, ok := r.modRepos[p]; ok {
-			return repo, moduleDir(mod, len(p))
+		if h, ok := r.modRepos[p]; ok {
+			if len(p) == len(mod) {
+				return h.repo, h.dir
+			}
+			return h.repo, h.dir + moduleDir(mod, len(p))
 		}
 		i := strings.LastIndex(p, "/")
 		if i < 0 {
@@ -505,38 +565,11 @@ func moduleDir(mod string, root int) string {
 	return dir + "/"
 }
 
-// deps gives the deps of all manifests of a PR's head. Its caller holds r.mu.
+// deps gives the deps of all manifests and submodules of a PR's head. Its
+// caller holds r.mu.
 func (r *DepReader) deps(p PR) []Dep {
-	out, _ := r.depsAt(p.HeadOID)
-	return out
-}
-
-// depsAt gives the deps of all manifests at a commit. ok is false when honk
-// did not read a manifest there. Its caller holds r.mu.
-func (r *DepReader) depsAt(oid string) (deps []Dep, ok bool) {
-	if oid == "" {
-		return nil, false
-	}
-	for _, parser := range r.parsers {
-		e, read := r.manifests[manifestKey(oid, parser.File())]
-		if !read || e.failed {
-			return nil, false
-		}
-		deps = append(deps, e.Deps...)
-	}
-	return deps, true
-}
-
-// bumped reports whether d, a dep at a PR's head, is new or has a higher
-// version than at the base. The base is the tip of the base branch, so a
-// base that moved past the head does not count as a bump.
-func bumped(d Dep, base []Dep) bool {
-	for _, b := range base {
-		if b.Module == d.Module {
-			return semver.Compare(d.Version, b.Version) > 0
-		}
-	}
-	return true
+	c, _ := r.depsAt(p.HeadOID, p.Repo)
+	return c.merged()
 }
 
 // pin is a dep that can make an edge: a commit of a module in another repo.
@@ -545,22 +578,37 @@ type pin struct {
 	bumped bool
 	repo   string
 	dir    string    // the module's folder in repo
-	at     time.Time // the commit time in the pseudo-version
+	at     time.Time // the commit time in the pseudo-version; zero for a submodule
 }
 
 // pins gives the deps of p that can make edges. A tag is a release, so no
-// PR waits on it. A module in p's own repo is p's own code. An indirect dep
-// is a dep of a dep, which p does not pin for its own code. Its caller holds r.mu.
+// PR waits on it. A module in p's own repo is p's own code, and so is a
+// module that a manifest of p declares, or that a replace finds in a local
+// folder outside a submodule. An indirect dep is a dep of a dep, which p does
+// not pin for its own code. Its caller holds r.mu.
 func (r *DepReader) pins(p PR) []pin {
+	head, ok := r.depsAt(p.HeadOID, p.Repo)
+	if !ok {
+		return nil
+	}
+	var bump map[string]bool
+	if base, known := r.depsAt(p.BaseOID, p.Repo); known {
+		bump = bumps(head, base)
+	}
 	var out []pin
-	base, known := r.depsAt(p.BaseOID)
-	for _, d := range r.deps(p) {
-		repo, dir := r.locate(d.Module)
-		if d.SHA == "" || d.Indirect || repo == "" || strings.EqualFold(repo, p.Repo) {
+	for _, d := range head.merged() {
+		if d.SHA == "" || d.Indirect || d.localOnly() || head.modules[strings.ToLower(d.Module)] {
+			continue
+		}
+		repo, dir := d.Repo, d.Dir
+		if d.Submodule == "" {
+			repo, dir = r.locate(d.Module)
+		}
+		if repo == "" || strings.EqualFold(repo, p.Repo) {
 			continue
 		}
 		at, _ := module.PseudoVersionTime(d.Version)
-		out = append(out, pin{Dep: d, bumped: known && bumped(d, base), repo: repo, dir: dir, at: at})
+		out = append(out, pin{Dep: d, bumped: bump[pinKey(d)], repo: repo, dir: dir, at: at})
 	}
 	return out
 }
@@ -676,7 +724,7 @@ const pinGrace = 14 * 24 * time.Hour
 // commit did not make it, and a PR that does not change the module's folder
 // does not change the module. Its caller holds r.mu.
 func (r *DepReader) likely(m PR, pn pin) bool {
-	if !pn.bumped || (!m.CreatedAt.IsZero() && pn.at.Before(m.CreatedAt.Add(-pinGrace))) {
+	if !pn.bumped || (!m.CreatedAt.IsZero() && !pn.at.IsZero() && pn.at.Before(m.CreatedAt.Add(-pinGrace))) {
 		return false
 	}
 	e, ok := r.files[m.HeadOID]
@@ -784,7 +832,9 @@ func (r *DepReader) Graph() DepGraph {
 		}
 		out := make([]Dep, len(deps))
 		for i, d := range deps {
-			d.Repo, _ = r.locate(d.Module)
+			if d.Submodule == "" {
+				d.Repo, _ = r.locate(d.Module)
+			}
 			out[i] = d
 		}
 		g.Deps[p.URL] = out
@@ -797,61 +847,6 @@ const depBatch = 50
 
 // githubDeps reads dependencies from GitHub with a Client.
 type githubDeps struct{ c *Client }
-
-func (g githubDeps) readFiles(ctx context.Context, path string, ats []fileAt) (map[string]fileResult, error) {
-	out := map[string]fileResult{}
-	var errs []error
-	for batch := range slices.Chunk(ats, depBatch) {
-		var q strings.Builder
-		vars := map[string]any{"path": path}
-		q.WriteString("query($path: String!")
-		for i, p := range batch {
-			owner, name, _ := strings.Cut(p.Repo, "/")
-			vars[fmt.Sprintf("o%d", i)], vars[fmt.Sprintf("n%d", i)], vars[fmt.Sprintf("s%d", i)] = owner, name, p.OID
-			fmt.Fprintf(&q, ", $o%d: String!, $n%d: String!, $s%d: GitObjectID!", i, i, i)
-		}
-		q.WriteString(") {")
-		for i := range batch {
-			fmt.Fprintf(&q, " p%d: repository(owner: $o%d, name: $n%d) { object(oid: $s%d) { ... on Commit { file(path: $path) { object { ... on Blob { text isTruncated } } } } } }", i, i, i, i)
-		}
-		q.WriteString(" }")
-
-		var data map[string]*struct {
-			Object *struct {
-				File *struct {
-					Object *struct {
-						Text        *string `json:"text"`
-						IsTruncated bool    `json:"isTruncated"`
-					} `json:"object"`
-				} `json:"file"`
-			} `json:"object"`
-		}
-		if err := g.c.graphql(ctx, q.String(), vars, &data); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		for i, p := range batch {
-			repo := data[fmt.Sprintf("p%d", i)]
-			var res fileResult
-			switch {
-			case repo == nil:
-				res.Err = fmt.Errorf("cannot read repo %s", p.Repo)
-			case repo.Object == nil:
-				res.Err = fmt.Errorf("cannot find commit %s", p.OID)
-			case repo.Object.File == nil:
-				res.Missing = true
-			case repo.Object.File.Object == nil || repo.Object.File.Object.Text == nil:
-				res.Err = fmt.Errorf("%s is not a text file", path)
-			case repo.Object.File.Object.IsTruncated:
-				res.Err = fmt.Errorf("%s is too large", path)
-			default:
-				res.Text = *repo.Object.File.Object.Text
-			}
-			out[p.OID] = res
-		}
-	}
-	return out, errors.Join(errs...)
-}
 
 func (g githubDeps) commitPulls(ctx context.Context, repo, sha string) ([]pullRef, error) {
 	owner, name, _ := strings.Cut(repo, "/")

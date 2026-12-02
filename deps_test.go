@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -61,7 +64,7 @@ replace github.com/local/thing => ../thing
 		{Module: "github.com/example-org/runner.podman", Version: "v0.0.0-20261120101010-aaaaaaaaaaaa", SHA: "aaaaaaaaaaaa"},
 		{Module: "github.com/nats-io/nats.go", Version: "v1.37.0"},
 		{Module: "github.com/fork/thing", Version: "v0.0.0-20261101000000-bbbbbbbbbbbb", SHA: "bbbbbbbbbbbb"},
-		{Module: "github.com/local/thing", Version: "v1.0.0"},
+		{Module: "github.com/local/thing", Version: "v1.0.0", Local: "../thing"},
 	}
 	if !slices.Equal(m.Deps, want) {
 		t.Errorf("deps =\n%+v\nwant\n%+v", m.Deps, want)
@@ -70,7 +73,7 @@ replace github.com/local/thing => ../thing
 
 func TestRepoOf(t *testing.T) {
 	r := NewDepReader()
-	r.modRepos["github.com/acmecorp/proxy-engine"] = "example-org/engine-proxy"
+	r.modRepos["github.com/acmecorp/proxy-engine"] = modHome{repo: "example-org/engine-proxy"}
 	for mod, want := range map[string]string{
 		"github.com/example-org/engine":                  "example-org/engine",
 		"github.com/example-org/engine/v2":               "example-org/engine",
@@ -92,10 +95,13 @@ func TestRepoOf(t *testing.T) {
 // fakeDeps is a depFetcher with fixed answers.
 type fakeDeps struct {
 	mu        sync.Mutex
-	files     map[string]string // OID → go.mod; a missing OID gives Missing
-	failHead  map[string]bool   // OID → a failed read of that commit
-	readErr   error             // fails the whole read
-	dropHead  map[string]bool   // OID → a commit in a failed batch
+	files     map[string]string            // commit OID → the root go.mod
+	tree      map[string]map[string]string // commit OID → path → text of more files
+	links     map[string]map[string]string // commit OID → path → the gitlink's commit
+	failHead  map[string]bool              // commit OID → a failed read of that commit
+	readErr   error                        // fails every read
+	dropHead  map[string]bool              // commit OID → a commit in a failed batch
+	failTree  map[string]bool              // repo → a failed read of every tree that is not a commit's root
 	pullsErr  error
 	cardsErr  error
 	pulls     map[string][]pullRef // repo@sha → PRs
@@ -103,13 +109,91 @@ type fakeDeps struct {
 	changed   map[string][]string  // head SHA → the files that the PR changes
 	truncated map[string]bool      // head SHA → the list is the first page only
 	filesErr  error
-	reads     []string // OIDs that readFiles got
+	reads     []string // OIDs that readTrees got
+	blobReads []string // OIDs that readBlobs got
 	fileHits  []string // head SHAs that prFiles got
 	pullHits  int
 	cardRefs  []pullRef
 }
 
-func (f *fakeDeps) readFiles(_ context.Context, _ string, ats []fileAt) (map[string]fileResult, error) {
+func fakeOID(prefix, s string) string {
+	h := sha1.Sum([]byte(s))
+	return prefix + hex.EncodeToString(h[:8])
+}
+
+// objects builds the git objects of every commit: the root tree of a commit
+// is under the commit OID, and other trees and blobs are under hashes of
+// their content, so two commits share a folder that did not change.
+func (f *fakeDeps) objects() (trees map[string][]treeEntry, blobs map[string]string) {
+	trees, blobs = map[string][]treeEntry{}, map[string]string{}
+	var build func(paths map[string]string, links map[string]string) []treeEntry
+	build = func(paths, links map[string]string) []treeEntry {
+		var out []treeEntry
+		subs, subLinks := map[string]map[string]string{}, map[string]map[string]string{}
+		for p, text := range paths {
+			if dir, rest, ok := strings.Cut(p, "/"); ok {
+				if subs[dir] == nil {
+					subs[dir] = map[string]string{}
+				}
+				subs[dir][rest] = text
+				continue
+			}
+			oid := fakeOID("b", text)
+			blobs[oid] = text
+			out = append(out, treeEntry{Name: p, Type: "blob", OID: oid})
+		}
+		for p, oid := range links {
+			if dir, rest, ok := strings.Cut(p, "/"); ok {
+				if subLinks[dir] == nil {
+					subLinks[dir] = map[string]string{}
+				}
+				subLinks[dir][rest] = oid
+				continue
+			}
+			out = append(out, treeEntry{Name: p, Type: "commit", OID: oid})
+		}
+		for _, dir := range slices.Sorted(maps.Keys(subs)) {
+			entries := build(subs[dir], subLinks[dir])
+			delete(subLinks, dir)
+			oid := fakeOID("t", fmt.Sprint(entries))
+			trees[oid] = entries
+			out = append(out, treeEntry{Name: dir, Type: "tree", OID: oid})
+		}
+		for dir, l := range subLinks {
+			entries := build(nil, l)
+			oid := fakeOID("t", fmt.Sprint(entries))
+			trees[oid] = entries
+			out = append(out, treeEntry{Name: dir, Type: "tree", OID: oid})
+		}
+		slices.SortFunc(out, func(a, b treeEntry) int { return strings.Compare(a.Name, b.Name) })
+		return out
+	}
+	commits := map[string]bool{}
+	for _, m := range []map[string]string{f.files} {
+		for c := range m {
+			commits[c] = true
+		}
+	}
+	for c := range f.tree {
+		commits[c] = true
+	}
+	for c := range f.links {
+		commits[c] = true
+	}
+	for c := range commits {
+		paths := maps.Clone(f.tree[c])
+		if paths == nil {
+			paths = map[string]string{}
+		}
+		if text, ok := f.files[c]; ok {
+			paths["go.mod"] = text
+		}
+		trees[c] = build(paths, f.links[c])
+	}
+	return trees, blobs
+}
+
+func (f *fakeDeps) readTrees(_ context.Context, ats []fileAt) (map[string]treeResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, at := range ats {
@@ -118,23 +202,46 @@ func (f *fakeDeps) readFiles(_ context.Context, _ string, ats []fileAt) (map[str
 	if f.readErr != nil {
 		return nil, f.readErr
 	}
-	out := map[string]fileResult{}
+	trees, _ := f.objects()
+	out := map[string]treeResult{}
 	var err error
 	for _, at := range ats {
-		if f.dropHead[at.OID] {
-			err = errors.New("batch failed")
+		if old, ok := out[at.OID]; ok && old.Err == nil {
 			continue
 		}
-		switch text, ok := f.files[at.OID]; {
-		case f.failHead[at.OID]:
-			out[at.OID] = fileResult{Err: errors.New("saml")}
+		switch entries, ok := trees[at.OID]; {
+		case f.dropHead[at.OID]:
+			err = errors.New("batch failed")
+		case f.failHead[at.OID], f.failTree[at.Repo] && strings.HasPrefix(at.OID, "t"):
+			out[at.OID] = treeResult{Err: errors.New("saml")}
 		case ok:
-			out[at.OID] = fileResult{Text: text}
+			out[at.OID] = treeResult{Entries: entries}
 		default:
-			out[at.OID] = fileResult{Missing: true}
+			out[at.OID] = treeResult{Entries: []treeEntry{}}
 		}
 	}
 	return out, err
+}
+
+func (f *fakeDeps) readBlobs(_ context.Context, ats []fileAt) (map[string]fileResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, at := range ats {
+		f.blobReads = append(f.blobReads, at.OID)
+	}
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	_, blobs := f.objects()
+	out := map[string]fileResult{}
+	for _, at := range ats {
+		if text, ok := blobs[at.OID]; ok {
+			out[at.OID] = fileResult{Text: text}
+		} else {
+			out[at.OID] = fileResult{Err: errors.New("no blob")}
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeDeps) prFiles(_ context.Context, prs []PR) (map[string]fileList, error) {
@@ -623,7 +730,7 @@ func TestDepIndirect(t *testing.T) {
 
 func TestModuleDir(t *testing.T) {
 	r := NewDepReader()
-	r.modRepos["example.dev/shandler"] = "some-dev/slog-handler"
+	r.modRepos["example.dev/shandler"] = modHome{repo: "some-dev/slog-handler"}
 	for mod, want := range map[string]string{
 		"github.com/AcmeCorp/api-server/go/cp-shared":    "go/cp-shared/",
 		"github.com/AcmeCorp/api-server/go/cp-shared/v3": "go/cp-shared/",
@@ -819,17 +926,526 @@ func TestDepPrune(t *testing.T) {
 	f := nexFetcher()
 	snap := nexSnapshot()
 	r.Run(context.Background(), f, snap, nexOrgs)
-	if len(r.manifests) != 3 || len(r.files) != 1 || len(r.pulls) != 4 {
-		t.Fatalf("caches: %d manifests, %d files, %d pulls", len(r.manifests), len(r.files), len(r.pulls))
+	if len(r.listings) != 3 || len(r.trees) != 3 || len(r.manifests) != 2 || len(r.files) != 1 || len(r.pulls) != 4 {
+		t.Fatalf("caches: %d listings, %d trees, %d manifests, %d files, %d pulls", len(r.listings), len(r.trees), len(r.manifests), len(r.files), len(r.pulls))
 	}
-	r.warned[manifestKey("head227", "go.mod")] = true
+	r.warned[manifestKey("head227", "tree")] = true
 
 	snap.Mine = snap.Mine[1:] // nex#227 merged
 	r.Run(context.Background(), f, snap, nexOrgs)
-	if len(r.manifests) != 1 || len(r.pulls) != 0 || len(r.warned) != 0 {
-		t.Errorf("caches: %v manifests, %v pulls, %v warned", r.manifests, r.pulls, r.warned)
+	if len(r.listings) != 1 || len(r.trees) != 1 || len(r.manifests) != 0 || len(r.pulls) != 0 || len(r.warned) != 0 {
+		t.Errorf("caches: %v listings, %v trees, %v manifests, %v pulls, %v warned", r.listings, r.trees, r.manifests, r.pulls, r.warned)
 	}
 	if len(r.files) != 0 {
 		t.Errorf("files = %v: pod66 is no longer in a dependency repo of any PR", r.files)
+	}
+}
+
+func listedFiles(r *DepReader, oid string) []string {
+	var out []string
+	for _, f := range r.listings[oid].files {
+		out = append(out, f.Dir+f.File)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestDepWalk(t *testing.T) {
+	mod := func(name string) string { return "module example.com/" + name + "\n" }
+	for _, c := range []struct {
+		name  string
+		files map[string]string
+		want  []string
+	}{
+		{"root and nested", map[string]string{"go.mod": mod("a"), "cmd/nex/go.mod": mod("b"), "cmd/nex/main.go": "package main"}, []string{"cmd/nex/go.mod", "go.mod"}},
+		{"nested only", map[string]string{"tests/go.mod": mod("t"), "tools/go.mod": mod("u"), "README.md": "hi"}, []string{"tests/go.mod", "tools/go.mod"}},
+		{"skipped folders", map[string]string{
+			"go.mod": mod("a"), "vendor/x/go.mod": mod("v"), "pkg/testdata/go.mod": mod("td"),
+			".github/go.mod": mod("gh"), "_old/go.mod": mod("old"), "web/node_modules/go.mod": mod("nm"),
+		}, []string{"go.mod"}},
+		{"depth", map[string]string{"a/b/c/d/go.mod": mod("d4"), "a/b/c/d/e/go.mod": mod("d5")}, []string{"a/b/c/d/go.mod"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := NewDepReader()
+			f := &fakeDeps{tree: map[string]map[string]string{"h": c.files}}
+			r.Run(context.Background(), f, &Snapshot{Mine: []PR{{URL: "u", Repo: "o/r", HeadOID: "h"}}}, nil)
+			if got := listedFiles(r, "h"); !slices.Equal(got, c.want) {
+				t.Errorf("files = %v, want %v", got, c.want)
+			}
+		})
+	}
+
+	warns := countWarns(t, "manifest search cut short")
+	files := map[string]string{}
+	for i := range walkFiles + 5 {
+		files[fmt.Sprintf("m%02d/go.mod", i)] = mod(fmt.Sprint(i))
+	}
+	r := NewDepReader()
+	f := &fakeDeps{tree: map[string]map[string]string{"h": files}}
+	snap := &Snapshot{Mine: []PR{{URL: "u", Repo: "o/r", HeadOID: "h"}}}
+	r.Run(context.Background(), f, snap, nil)
+	r.Run(context.Background(), f, snap, nil)
+	if got := listedFiles(r, "h"); len(got) != walkFiles {
+		t.Errorf("got %d files, want %d", len(got), walkFiles)
+	}
+	if *warns != 1 {
+		t.Errorf("warnings = %d, want 1", *warns)
+	}
+}
+
+func TestDepWalkCache(t *testing.T) {
+	shared := "module github.com/o/r/lib\nrequire github.com/o/dep v0.0.0-20261101000000-aaaaaaaaaaaa\n"
+	f := &fakeDeps{tree: map[string]map[string]string{
+		"h": {"lib/go.mod": shared, "svc/go.mod": "module github.com/o/r/svc\nrequire github.com/o/dep v0.0.0-20261102000000-bbbbbbbbbbbb\n"},
+		"b": {"lib/go.mod": shared, "svc/go.mod": "module github.com/o/r/svc\n"},
+	}}
+	snap := &Snapshot{Mine: []PR{{URL: "u", Repo: "o/r", HeadOID: "h", BaseOID: "b"}}}
+	r := NewDepReader()
+	r.Run(context.Background(), f, snap, nil)
+	r.Run(context.Background(), f, snap, nil)
+	// h, b, lib/ once for both, and svc/ twice as it differs.
+	if len(f.reads) != 5 {
+		t.Errorf("tree reads = %v", f.reads)
+	}
+	if len(f.blobReads) != 3 {
+		t.Errorf("blob reads = %v", f.blobReads)
+	}
+}
+
+func TestDepMerge(t *testing.T) {
+	f := &fakeDeps{tree: map[string]map[string]string{"h": {
+		"a/go.mod": "module github.com/o/r/a\nrequire (\n github.com/x/lib v1.2.0\n github.com/x/ind v1.0.0 // indirect\n)\n",
+		"b/go.mod": "module github.com/o/r/b\nrequire (\n github.com/x/lib v1.3.0\n github.com/x/ind v1.0.0\n)\n",
+		"c/go.mod": "module github.com/o/r/c\nrequire github.com/x/lib v1.1.0\n",
+	}}}
+	r := NewDepReader()
+	r.Run(context.Background(), f, &Snapshot{Mine: []PR{{URL: "u", Repo: "o/r", HeadOID: "h"}}}, nil)
+	got := map[string]Dep{}
+	for _, d := range r.Graph().Deps["u"] {
+		got[d.Module] = d
+	}
+	if len(got) != 2 || got["github.com/x/lib"].Version != "v1.3.0" || got["github.com/x/ind"].Indirect {
+		t.Errorf("deps = %+v", got)
+	}
+}
+
+func TestDepSiblings(t *testing.T) {
+	// The repo was renamed, so its module lines name the old repo.
+	f := &fakeDeps{tree: map[string]map[string]string{"h": {
+		"go/a/go.mod": "module github.com/o/old/go/a\nrequire github.com/o/old/go/b v0.0.0-20261101000000-aaaaaaaaaaaa\n",
+		"go/b/go.mod": "module github.com/o/old/go/b\nrequire (\n github.com/o/lib v0.0.0-20261101000000-bbbbbbbbbbbb\n github.com/x/y v0.0.0-20261101000000-cccccccccccc\n)\nreplace github.com/o/lib => ../lib\n",
+	}}}
+	r := NewDepReader()
+	r.Run(context.Background(), f, &Snapshot{Mine: []PR{{URL: "u", Repo: "o/new", HeadOID: "h"}}}, []string{"o"})
+	if got := edgeSet(r.Graph().Edges); !maps.Equal(got, map[string]bool{"repo x/y  -> u": true}) {
+		t.Errorf("edges = %v", got)
+	}
+}
+
+func TestDepBumpPerPath(t *testing.T) {
+	const (
+		old = "v0.0.0-20261001000000-aaaaaaaaaaaa"
+		up  = "v0.0.0-20261101000000-bbbbbbbbbbbb"
+	)
+	req := func(mod, v string) string {
+		return "module github.com/o/r/" + mod + "\nrequire github.com/o/dep " + v + "\n"
+	}
+	for _, c := range []struct {
+		name       string
+		head, base map[string]string
+		want       bool
+	}{
+		{"one module moves up", map[string]string{"a/go.mod": req("a", up), "b/go.mod": req("b", old)}, map[string]string{"a/go.mod": req("a", old), "b/go.mod": req("b", old)}, true},
+		{"no module moves", map[string]string{"a/go.mod": req("a", old), "b/go.mod": req("b", up)}, map[string]string{"a/go.mod": req("a", old), "b/go.mod": req("b", up)}, false},
+		{"an added go.mod", map[string]string{"a/go.mod": req("a", old), "b/go.mod": req("b", old)}, map[string]string{"a/go.mod": req("a", old)}, true},
+		{"a go.mod moves, same version", map[string]string{"b/go.mod": req("b", up)}, map[string]string{"b/go.mod": req("b", up), "a/go.mod": req("a", old)}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeDeps{tree: map[string]map[string]string{"h": c.head, "b": c.base}}
+			r := NewDepReader()
+			r.Run(context.Background(), f, &Snapshot{Mine: []PR{{URL: "u", Repo: "o/r", HeadOID: "h", BaseOID: "b"}}}, nil)
+			es := r.Graph().Edges
+			if len(es) != 1 || es[0].Bumped != c.want {
+				t.Errorf("edges = %+v, want bumped %v", es, c.want)
+			}
+		})
+	}
+}
+
+func TestDepLearnedDir(t *testing.T) {
+	// A vanity module path in a folder of a monorepo.
+	f := &fakeDeps{
+		tree: map[string]map[string]string{
+			"hm": {"go/lib/go.mod": "module example.com/lib/v2\n", "go/lib/x.go": "package lib"},
+			"ha": {"go.mod": "module github.com/o/app\nrequire example.com/lib/v2 v2.0.0-20261101000000-abcdefabcdef\n"},
+		},
+		changed: map[string][]string{"hm": {"go/lib/x.go"}},
+	}
+	snap := &Snapshot{Mine: []PR{
+		{URL: "um", Repo: "o/mono", HeadOID: "hm"},
+		{URL: "ua", Repo: "o/app", HeadOID: "ha", BaseOID: "ba"},
+	}}
+	r := NewDepReader()
+	r.Run(context.Background(), f, snap, []string{"o"})
+	if repo, dir := r.locate("example.com/lib/v2"); repo != "o/mono" || dir != "go/lib/" {
+		t.Errorf("locate = %q %q", repo, dir)
+	}
+	if repo, dir := r.locate("example.com/lib/v2/sub"); repo != "o/mono" || dir != "go/lib/sub/" {
+		t.Errorf("locate sub = %q %q", repo, dir)
+	}
+	if !edgeSet(r.Graph().Edges)["likely o/mono um -> ua"] {
+		t.Errorf("edges = %v", edgeSet(r.Graph().Edges))
+	}
+}
+
+func TestParseGitmodules(t *testing.T) {
+	got := parseGitmodules(`# a comment
+[submodule "a"]
+	path = go/a
+	url = https://github.com/o/a
+[submodule "b"]
+	path = go/b
+	url = https://github.com/o/b.git
+[core]
+	path = not/a/submodule
+[submodule "c"]
+	url = git@github.com:o2/c.git
+	path = go/c
+[submodule "d"]
+	path = d
+	url = ../d
+[submodule "e"]
+	path = e
+	url = ../../o3/e.git
+[submodule "f"]
+	path = f
+	url = https://gitlab.com/o/f
+[submodule "g"]
+	path = g
+	url = ssh://git@github.com/o/g.git
+[submodule "h"]
+	path = h
+	url = ../../../h
+`)
+	want := map[string]string{
+		"go/a": "o/a", "go/b": "o/b", "go/c": "o2/c", "d": "o/d", "e": "o3/e", "f": "", "g": "o/g", "h": "",
+	}
+	if len(got) != len(want) {
+		t.Errorf("submodules = %v", got)
+	}
+	for p, repo := range want {
+		if r := submoduleRepo(got[p], "o/super"); r != repo {
+			t.Errorf("%s: %q → %q, want %q", p, got[p], r, repo)
+		}
+	}
+}
+
+const (
+	pc21   = "https://github.com/example-org/plugin-sdk/pull/21"
+	pcHead = "eeaafdba9cbade557be31def51833915c015d68a"
+	pcBase = "1111111111111111111111111111111111111111"
+)
+
+// subCase is the live case of api-server#5098: cp-server requires
+// plugin-sdk at a tag, and replaces it with the submodule that points
+// at the head of plugin-sdk#21.
+func subCase(baseLink string) (*Snapshot, *fakeDeps) {
+	gitmodules := "[submodule \"go/plugin-sdk\"]\n\tpath = go/plugin-sdk\n\turl = https://github.com/example-org/plugin-sdk\n"
+	server := `module github.com/AcmeCorp/api-server/go/cp-server
+
+require (
+	github.com/example-org/plugin-sdk/v2 v2.0.0-rc.3
+	github.com/AcmeCorp/api-server/go/cp-shared v0.0.0
+)
+
+replace (
+	github.com/AcmeCorp/api-server/go/cp-shared v0.0.0 => ../cp-shared
+	github.com/example-org/plugin-sdk/v2 => ../plugin-sdk
+)
+`
+	files := map[string]string{
+		".gitmodules":          gitmodules,
+		"go/cp-server/go.mod":  server,
+		"go/cp-shared/go.mod":  "module github.com/AcmeCorp/api-server/go/cp-shared\n",
+		"go/cp-shared/main.go": "package shared",
+	}
+	snap := &Snapshot{Mine: []PR{
+		{URL: cp5098, Repo: "AcmeCorp/api-server", Number: 5098, HeadOID: "hc", BaseOID: "bc"},
+		{URL: pc21, Repo: "example-org/plugin-sdk", Number: 21, HeadOID: pcHead, CreatedAt: time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)},
+	}}
+	f := &fakeDeps{
+		tree:    map[string]map[string]string{"hc": files, "bc": files},
+		links:   map[string]map[string]string{"hc": {"go/plugin-sdk": pcHead}},
+		changed: map[string][]string{pcHead: {"component.go"}},
+		pulls:   map[string][]pullRef{"example-org/plugin-sdk@" + pcHead: {{Repo: "example-org/plugin-sdk", Number: 21, URL: pc21, Open: true}}},
+	}
+	if baseLink != "" {
+		f.links["bc"] = map[string]string{"go/plugin-sdk": baseLink}
+	}
+	return snap, f
+}
+
+func TestDepSubmodule(t *testing.T) {
+	snap, f := subCase(pcBase)
+	r := NewDepReader()
+	r.Run(context.Background(), f, snap, []string{"AcmeCorp", "example-org"})
+	g := r.Graph()
+	want := map[string]bool{
+		"repo example-org/plugin-sdk  -> " + cp5098:               true,
+		"exact example-org/plugin-sdk " + pc21 + " -> " + cp5098:  true,
+		"likely example-org/plugin-sdk " + pc21 + " -> " + cp5098: true,
+	}
+	if got := edgeSet(g.Edges); !maps.Equal(got, want) {
+		t.Errorf("edges = %v, want %v", got, want)
+	}
+	for _, e := range g.Edges {
+		if e.Module != "github.com/example-org/plugin-sdk/v2" || e.Version != pcHead[:12] || e.SHA != pcHead || !e.Bumped {
+			t.Errorf("edge = %+v", e)
+		}
+	}
+	if f.pullHits != 1 {
+		t.Errorf("commit pulls calls = %d, want 1", f.pullHits)
+	}
+	var sub Dep
+	for _, d := range g.Deps[cp5098] {
+		if d.Module == "go/plugin-sdk" {
+			sub = d
+		}
+	}
+	if sub.Repo != "example-org/plugin-sdk" || sub.SHA != pcHead || sub.Version != pcHead[:12] {
+		t.Errorf("submodule dep = %+v", sub)
+	}
+}
+
+func TestDepSubmoduleBump(t *testing.T) {
+	for _, c := range []struct {
+		name, base string
+		bumped     bool
+	}{
+		{"the pointer moves", pcBase, true},
+		{"the pointer stays", pcHead, false},
+		{"a new submodule", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			snap, f := subCase(c.base)
+			r := NewDepReader()
+			r.Run(context.Background(), f, snap, []string{"AcmeCorp", "example-org"})
+			got := edgeSet(r.Graph().Edges)
+			if got["likely example-org/plugin-sdk "+pc21+" -> "+cp5098] != c.bumped {
+				t.Errorf("edges = %v, want likely %v", got, c.bumped)
+			}
+			for _, e := range r.Graph().Edges {
+				if e.Bumped != c.bumped {
+					t.Errorf("edge = %+v, want bumped %v", e, c.bumped)
+				}
+			}
+		})
+	}
+}
+
+func TestDepBumpFollowsPin(t *testing.T) {
+	const (
+		v1 = "v0.0.0-20261001000000-aaaaaaaaaaaa"
+		v2 = "v0.0.0-20261101000000-bbbbbbbbbbbb"
+		v3 = "v0.0.0-20261201000000-cccccccccccc"
+	)
+	req := func(mod, v, note string) string {
+		return "module github.com/o/r/" + mod + "\nrequire github.com/o/dep " + v + note + "\n"
+	}
+	for _, c := range []struct {
+		name       string
+		head, base map[string]string
+		version    string
+	}{
+		{"an indirect dep moves", map[string]string{"a/go.mod": req("a", v1, ""), "b/go.mod": req("b", v2, " // indirect")},
+			map[string]string{"a/go.mod": req("a", v1, ""), "b/go.mod": req("b", v1, " // indirect")}, v1},
+		{"a lower pin moves", map[string]string{"a/go.mod": req("a", v2, ""), "b/go.mod": req("b", v3, "")},
+			map[string]string{"a/go.mod": req("a", v1, ""), "b/go.mod": req("b", v3, "")}, v3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeDeps{tree: map[string]map[string]string{"h": c.head, "b": c.base}}
+			r := NewDepReader()
+			r.Run(context.Background(), f, &Snapshot{Mine: []PR{{URL: "u", Repo: "o/r", HeadOID: "h", BaseOID: "b"}}}, nil)
+			es := r.Graph().Edges
+			if len(es) != 1 || es[0].Version != c.version || es[0].Bumped {
+				t.Errorf("edges = %+v, want %s and no bump", es, c.version)
+			}
+		})
+	}
+}
+
+func TestDepLocalLoses(t *testing.T) {
+	const (
+		v1 = "v0.0.0-20261001000000-aaaaaaaaaaaa"
+		v2 = "v0.0.0-20261101000000-bbbbbbbbbbbb"
+	)
+	f := &fakeDeps{tree: map[string]map[string]string{"h": {
+		"a/go.mod": "module github.com/o/r/a\nrequire github.com/x/y " + v2 + "\nreplace github.com/x/y => ../../../y\n",
+		"b/go.mod": "module github.com/o/r/b\nrequire github.com/x/y " + v1 + "\n",
+	}}}
+	r := NewDepReader()
+	r.Run(context.Background(), f, &Snapshot{Mine: []PR{{URL: "u", Repo: "o/r", HeadOID: "h"}}}, []string{"x"})
+	es := r.Graph().Edges
+	if len(es) != 1 || es[0].FromRepo != "x/y" || es[0].Version != v1 {
+		t.Errorf("edges = %+v", es)
+	}
+}
+
+func TestDepCutNoBump(t *testing.T) {
+	const v1 = "v0.0.0-20261001000000-aaaaaaaaaaaa"
+	head, base := map[string]string{}, map[string]string{}
+	for i := 1; i <= walkFiles+1; i++ {
+		text := fmt.Sprintf("module github.com/o/r/m%02d\nrequire github.com/o/dep %s\n", i, v1)
+		base[fmt.Sprintf("m%02d/go.mod", i)] = text
+		if i != 1 {
+			head[fmt.Sprintf("m%02d/go.mod", i)] = text
+		}
+	}
+	f := &fakeDeps{tree: map[string]map[string]string{"h": head, "b": base}}
+	r := NewDepReader()
+	r.Run(context.Background(), f, &Snapshot{Mine: []PR{{URL: "u", Repo: "o/r", HeadOID: "h", BaseOID: "b"}}}, nil)
+	es := r.Graph().Edges
+	if len(es) != 1 || es[0].Bumped {
+		t.Errorf("edges = %+v, want one edge and no bump", es)
+	}
+}
+
+func TestDepTreeCap(t *testing.T) {
+	files := map[string]string{}
+	for i := range walkTrees + 100 {
+		files[fmt.Sprintf("d%03d/x.txt", i)] = fmt.Sprint(i)
+	}
+	f := &fakeDeps{tree: map[string]map[string]string{"h": files}}
+	r := NewDepReader()
+	r.Run(context.Background(), f, &Snapshot{Mine: []PR{{URL: "u", Repo: "o/r", HeadOID: "h"}}}, nil)
+	if len(f.reads) != walkTrees || !r.listings["h"].cut {
+		t.Errorf("read %d trees, cut %v; want %d and a cut", len(f.reads), r.listings["h"].cut, walkTrees)
+	}
+}
+
+func TestDepBaseGitmodulesFails(t *testing.T) {
+	snap, f := subCase(pcHead)
+	base := maps.Clone(f.tree["bc"])
+	base[".gitmodules"] += "# base\n"
+	f.tree["bc"] = base
+	r := NewDepReader()
+	r.Run(context.Background(), dropBlob{f, base[".gitmodules"]}, snap, []string{"AcmeCorp", "example-org"})
+	es := r.Graph().Edges
+	if len(es) == 0 {
+		t.Fatal("no edges")
+	}
+	for _, e := range es {
+		if e.Bumped || e.Kind == EdgeLikely {
+			t.Errorf("edge = %+v: an unread base .gitmodules moves nothing", e)
+		}
+	}
+}
+
+// dropBlob is a fetcher whose blob call fails for one text.
+type dropBlob struct {
+	*fakeDeps
+	drop string
+}
+
+func (d dropBlob) readBlobs(ctx context.Context, ats []fileAt) (map[string]fileResult, error) {
+	out, err := d.fakeDeps.readBlobs(ctx, ats)
+	for oid, res := range out {
+		if res.Text == d.drop {
+			delete(out, oid)
+		}
+	}
+	return out, err
+}
+
+func TestDepTreeErrorRetry(t *testing.T) {
+	r := NewDepReader()
+	clock := now
+	r.now = func() time.Time { return clock }
+	lib := "module github.com/o/lib\n"
+	f := &fakeDeps{
+		tree:     map[string]map[string]string{"ha": {"lib/go.mod": lib}, "hb": {"lib/go.mod": lib}},
+		failTree: map[string]bool{"o/a": true},
+		failHead: map[string]bool{"hc": true},
+	}
+	snap := &Snapshot{Mine: []PR{
+		{URL: "ua", Repo: "o/a", HeadOID: "ha"},
+		{URL: "ub", Repo: "o/b", HeadOID: "hb"},
+		{URL: "uc", Repo: "o/c", HeadOID: "hc"},
+	}}
+	r.Run(context.Background(), f, snap, nil)
+	if got := listedFiles(r, "hb"); !slices.Equal(got, []string{"lib/go.mod"}) {
+		t.Errorf("o/b files = %v: an error of o/a must not fail o/b", got)
+	}
+	if !r.listings["hc"].failed {
+		t.Fatal("hc did not fail")
+	}
+	delete(f.failHead, "hc")
+	clock = clock.Add(depRetry)
+	r.Run(context.Background(), f, snap, nil)
+	if r.listings["hc"].failed {
+		t.Error("hc was not read again after depRetry")
+	}
+}
+
+func TestDepLearnOrder(t *testing.T) {
+	f := &fakeDeps{tree: map[string]map[string]string{
+		"h1": {"new/go.mod": "module example.com/m\n"},
+		"b1": {"old/go.mod": "module example.com/m\n"},
+		"h2": {"z/go.mod": "module example.com/n\n"},
+		"h3": {"a/go.mod": "module example.com/n\n"},
+	}}
+	prs := []PR{
+		{URL: "u1", Repo: "o/r", HeadOID: "h1", BaseOID: "b1"},
+		{URL: "u2", Repo: "o/r", HeadOID: "h2"},
+		{URL: "u3", Repo: "o/r", HeadOID: "h3"},
+	}
+	for _, order := range [][]PR{prs, {prs[2], prs[1], prs[0]}} {
+		r := NewDepReader()
+		r.Run(context.Background(), f, &Snapshot{Mine: order}, nil)
+		if _, dir := r.locate("example.com/m"); dir != "old/" {
+			t.Errorf("m dir = %q, want the base's", dir)
+		}
+		if _, dir := r.locate("example.com/n"); dir != "a/" {
+			t.Errorf("n dir = %q, want the smallest", dir)
+		}
+		r.Run(context.Background(), f, &Snapshot{Mine: order[:1]}, nil)
+		if _, ok := r.modRepos["example.com/n"]; ok && order[0].URL == "u1" {
+			t.Error("modRepos kept a module that no PR has")
+		}
+	}
+}
+
+func TestSubmoduleURLForms(t *testing.T) {
+	for u, want := range map[string]string{
+		"ssh://github.com/o/a.git":          "o/a",
+		"https://user@github.com/o/b":       "o/b",
+		"https://www.github.com/o/c":        "o/c",
+		"HTTPS://GitHub.com/o/d.git":        "o/d",
+		"git@GITHUB.com:o/e.git":            "o/e",
+		"ssh://git@github.com:o/f":          "o/f",
+		"https://github.com.evil.com/o/g":   "",
+		"github.com/o/h":                    "",
+		"https://gitlab.com/o/i":            "",
+		"https://github.com/o/j/extra/path": "",
+	} {
+		if got := submoduleRepo(u, "o/super"); got != want {
+			t.Errorf("submoduleRepo(%q) = %q, want %q", u, got, want)
+		}
+	}
+}
+
+func TestDepReplaceOutsideRepo(t *testing.T) {
+	for _, local := range []string{"/go/plugin-sdk", `..\plugin-sdk`} {
+		snap, f := subCase(pcBase)
+		files := maps.Clone(f.tree["hc"])
+		files["go/cp-server/go.mod"] = strings.Replace(files["go/cp-server/go.mod"], "=> ../plugin-sdk", "=> "+local, 1)
+		f.tree["hc"] = files
+		r := NewDepReader()
+		r.Run(context.Background(), f, snap, []string{"AcmeCorp", "example-org"})
+		for _, d := range r.Graph().Deps[cp5098] {
+			if d.Module == "github.com/example-org/plugin-sdk/v2" && d.Submodule != "" {
+				t.Errorf("%s: replace pins the submodule: %+v", local, d)
+			}
+		}
 	}
 }
