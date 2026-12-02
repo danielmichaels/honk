@@ -22,10 +22,19 @@ var webDist embed.FS
 // prSource gives the PR list. With refresh, it polls GitHub now.
 type prSource func(ctx context.Context, includeIdle, refresh bool) (PRList, error)
 
+// uiAddr is HONK on a phone keypad. A fixed port keeps the page's address, and
+// so its origin and browser storage, the same across restarts.
+const uiAddr = "127.0.0.1:4665"
+
 // startUI serves the web UI on 127.0.0.1 in the background and returns its URL.
-// The page talks only to this server, never to GitHub.
+// The page talks only to this server, never to GitHub. When another program
+// holds uiAddr, honk takes any free port.
 func startUI(src prSource, graph graphSource, edits *edgeStore) (string, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", uiAddr)
+	if err != nil {
+		slog.Warn("ui port in use, taking a free port", "addr", uiAddr, "err", err)
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	}
 	if err != nil {
 		return "", err
 	}

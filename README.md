@@ -21,9 +21,9 @@ To start honk at login, turn on **Settings → Start at login**, or run `task lo
 
 ## Web UI
 
-Click **Open UI** in honk's menu to open a page in your browser with the same lists as `list_prs`. The page talks only to honk, never to GitHub. It shows the result of honk's last poll, the same as the menu. **Refresh** tells honk to poll now. The server listens only on `127.0.0.1`.
+Click **Open UI** in honk's menu to open a page in your browser with the same lists as `list_prs`. The page talks only to honk, never to GitHub. It shows the result of honk's last poll, the same as the menu. **Refresh** tells honk to poll now. The server listens only on `127.0.0.1`, on port 4665, which spells HONK on a phone keypad. When another program holds that port, honk takes a free one.
 
-The page is a React app in `web/`. The build needs Node, and `task build` runs `npm ci` and `npm run build` for you. Go embeds the result, `web/dist`. To change the page with live reload, click **Open UI**, then run `HONK_URL=<the address of the page> npm run dev` in `web/`.
+The page is a React app in `web/`. The build needs Node, and `task build` runs `npm ci` and `npm run build` for you. Go embeds the result, `web/dist`. To change the page with live reload, click **Open UI**, then run `npm run dev` in `web/`. If honk had to take another port, set `HONK_URL` to the address of the page.
 
 ## Token
 
