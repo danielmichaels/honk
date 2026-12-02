@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout } from "./layout.ts";
-import { autoEdges, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles } from "./model.ts";
+import { autoEdges, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pinsOf, repoDepsApplies, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles } from "./model.ts";
 import type { Graph, PRNode } from "./types.ts";
 
 const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
@@ -37,9 +37,12 @@ function fixture(): Graph {
   };
 }
 
+// The default toggles with Show repo deps on.
+const withDeps: Toggles = { ...defaultToggles, repoDeps: true };
+
 const nodesOf = async (...a: Parameters<typeof layout>) => (await layout(...a)).nodes;
 const ids = (v: { edges: { id: string }[] }) => v.edges.map((e) => e.id).sort();
-const t = (over: Partial<Toggles>): Toggles => ({ scope: "all", mapping: "likely", showHidden: false, showIdle: false, mentions: false, ...over });
+const t = (over: Partial<Toggles>): Toggles => ({ scope: "all", mapping: "likely", showHidden: false, showIdle: false, mentions: false, repoDeps: false, ...over });
 
 test("mapping picks the edge kinds, and exact wins over likely", () => {
   const g = fixture();
@@ -182,7 +185,7 @@ test("a repo box with no shown PR stays for its repo edge", () => {
 });
 
 test("the default shows PRs linked to PRs, with exact and likely edges", () => {
-  assert.deepEqual(defaultToggles, { scope: "linked", mapping: "likely", showHidden: false, showIdle: false, mentions: false });
+  assert.deepEqual(defaultToggles, { scope: "linked", mapping: "likely", showHidden: false, showIdle: false, mentions: false, repoDeps: false });
 });
 
 // cp#5098's body says "Needs pc#21". Its body also names svc#9 in passing.
@@ -219,15 +222,15 @@ test("a body edge that waits links PRs by default, and a mention needs its toggl
 test("a body edge hides as other auto edges do, and does not stand for a repo edge", () => {
   const g = bodyFixture();
   g.edges.push({ from: "sio/pc", to: "ce/cp#5098", kind: "repo", module: "github.com/sio/pc", version: "v0.0.0-x", bumped: true });
-  const v = filterGraph(g, defaultToggles);
+  const v = filterGraph(g, withDeps);
   assert.ok(ids(v).includes("repo:sio/pc->ce/cp"));
 
   const e = v.edges.find((e) => e.kind === "body")!;
   assert.deepEqual(autoEdges(e), [{ from: "sio/pc#21", to: "ce/cp#5098", kind: "body" }]);
   g.edits.hidden.push(...autoEdges(e));
-  const hidden = filterGraph(g, defaultToggles);
+  const hidden = filterGraph(g, withDeps);
   assert.ok(!ids(hidden).includes(e.id));
-  assert.equal(filterGraph(g, { ...defaultToggles, showHidden: true }).edges.find((x) => x.id === e.id)?.hidden, true);
+  assert.equal(filterGraph(g, { ...withDeps, showHidden: true }).edges.find((x) => x.id === e.id)?.hidden, true);
 });
 
 // The live case: CE/nex#227 bumps example-org/engine, where your PR nex#529 is
@@ -253,21 +256,21 @@ function linkedFixture(): Graph {
 
 test("scope linked shows PR edges, and bumped repo edges box to box", () => {
   const g = linkedFixture();
-  const v = filterGraph(g, defaultToggles);
+  const v = filterGraph(g, withDeps);
   assert.deepEqual(v.prs.map((p) => p.id), ["ce/nex#227", "sio/nex#529"]);
   assert.deepEqual(v.repos.map((r) => r.id), ["ce/nex", "sio/nex", "sio/podman"]);
   assert.deepEqual(ids(v), ["likely:sio/nex#529->ce/nex#227", "repo:sio/podman->ce/nex"]);
   assert.equal(v.edges.find((e) => e.kind === "repo")!.bumped, true);
 
   // With likely off, the bump of sio/nex shows as a repo edge.
-  const exact = filterGraph(g, { ...defaultToggles, mapping: "exact" });
+  const exact = filterGraph(g, { ...withDeps, mapping: "exact" });
   assert.deepEqual(exact.prs.map((p) => p.id), ["ce/nex#227"]);
   assert.deepEqual(ids(exact), ["repo:sio/nex->ce/nex", "repo:sio/podman->ce/nex"]);
 
   // A repo edge that is not bumped shows only between boxes that show.
   g.prs.push(pr("ce/catalog", 5, "snapshot"));
   g.edges.push({ from: "ce/catalog#5", to: "sio/nex#529", kind: "exact", module: "m", version: "v" });
-  assert.ok(ids(filterGraph(g, defaultToggles)).includes("repo:ce/catalog->ce/nex"));
+  assert.ok(ids(filterGraph(g, withDeps)).includes("repo:ce/catalog->ce/nex"));
 });
 
 test("repo edges to PRs in one box make one edge, and hide as one", () => {
@@ -311,11 +314,11 @@ test("Show hidden in scope linked brings back the PRs of hidden edges", () => {
     { from: "sio/nex", to: "ce/nex#227", kind: "repo" },
     { from: "sio/podman", to: "ce/nex#227", kind: "repo" },
   ];
-  const off = filterGraph(g, defaultToggles);
+  const off = filterGraph(g, withDeps);
   assert.deepEqual(off.prs.map((p) => p.id), []);
   assert.deepEqual(ids(off), []);
 
-  const on = filterGraph(g, { ...defaultToggles, showHidden: true });
+  const on = filterGraph(g, { ...withDeps, showHidden: true });
   assert.deepEqual(on.prs.map((p) => p.id), ["ce/nex#227", "sio/nex#529"]);
   assert.deepEqual(on.extra.sort(), ["ce/nex", "ce/nex#227", "sio/nex", "sio/nex#529", "sio/podman"]);
   assert.deepEqual(ids(on), [
@@ -331,8 +334,8 @@ test("the linked view does not depend on the order of the edges", () => {
   g.edits.hidden = [{ from: "sio/nex#529", to: "ce/nex#227", kind: "likely" }];
   g.edges.push({ from: "sio/ui", to: "ce/nex#227", kind: "repo", module: "m", version: "v" });
   for (const showHidden of [false, true]) {
-    const a = filterGraph(g, { ...defaultToggles, showHidden });
-    const b = filterGraph({ ...g, edges: [...g.edges].reverse() }, { ...defaultToggles, showHidden });
+    const a = filterGraph(g, { ...withDeps, showHidden });
+    const b = filterGraph({ ...g, edges: [...g.edges].reverse() }, { ...withDeps, showHidden });
     assert.deepEqual(a.repos.map((r) => r.id).sort(), b.repos.map((r) => r.id).sort());
     assert.deepEqual(a.prs, b.prs);
     assert.deepEqual(ids(a), ids(b));
@@ -376,7 +379,7 @@ function fanIn(): Graph {
 }
 
 test("a box has one port for each box edge into it, in the order of their sources", async () => {
-  const v = filterGraph(fanIn(), defaultToggles);
+  const v = filterGraph(fanIn(), withDeps);
   const into = v.edges.filter((e) => e.to === "t/app");
   assert.equal(into.length, 5);
   const { nodes, routes } = await layout(v, {});
@@ -396,11 +399,11 @@ test("a box has one port for each box edge into it, in the order of their source
 });
 
 test("box edge labels sit toward their source and do not overlap", async () => {
-  const v = filterGraph(fanIn(), defaultToggles);
+  const v = filterGraph(fanIn(), withDeps);
   const { nodes, routes } = await layout(v, {});
   const at = new Map(nodes.map((n) => [n.id, n]));
   const into = v.edges.filter((e) => e.to === "t/app");
-  assert.ok(into.every((e) => noteOf(e) === "2 PRs"));
+  assert.ok(into.every((e) => noteOf(e) === "#1, #2"));
   const labels = into.map((e) => routes[e.id].label!);
   const meets = (a: Rect, b: Rect) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
   for (let i = 0; i < labels.length; i++) for (let j = i + 1; j < labels.length; j++) assert.ok(!meets(labels[i], labels[j]), `${i} and ${j}`);
@@ -412,12 +415,17 @@ test("box edge labels sit toward their source and do not overlap", async () => {
   }
 });
 
-test("a label reads bumped, or the number of PRs", () => {
+test("a bumped box edge names the PRs that bump the pin, and a grey one has no label", () => {
   const e = { id: "x", from: "a", to: "b", kind: "repo" as const, hidden: false, bumped: true };
   const m = { module: "m", version: "v", bumped: true };
-  assert.equal(noteOf({ ...e, members: [{ pr: "b#1", ...m }] }), "bumped");
-  assert.equal(noteOf({ ...e, members: [{ pr: "b#1", ...m }, { pr: "b#2", ...m }] }), "2 PRs");
-  assert.equal(noteOf({ ...e, bumped: false, members: [{ pr: "b#1", ...m, bumped: false }] }), "");
+  const quiet = { ...m, bumped: false };
+  assert.equal(noteOf({ ...e, members: [{ pr: "b#1", ...m }] }), "#1");
+  assert.equal(noteOf({ ...e, members: [{ pr: "b#227", ...m }, { pr: "b#230", ...quiet }] }), "#227", "only the PR that bumps");
+  assert.equal(noteOf({ ...e, members: [{ pr: "b#230", ...m }, { pr: "b#227", ...m }] }), "#227, #230");
+  assert.equal(noteOf({ ...e, members: [1, 2, 3].map((n) => ({ pr: `b#${n}`, ...m })) }), "3 PRs");
+  const grey = { ...e, bumped: false, members: [{ pr: "b#1", ...quiet }, { pr: "b#2", ...quiet }] };
+  assert.equal(noteOf(grey), "");
+  assert.equal(pinsOf(grey), "b#1: m v\nb#2: m v");
   assert.equal(noteOf({ ...e, hidden: true, members: [{ pr: "b#1", ...m }] }), "");
 });
 
@@ -483,8 +491,8 @@ test("Show hidden does not change the label of a box edge to a PR that shows onl
     ],
     edits: { manual: [], hidden: [{ from: "t#2", to: "s#1", kind: "exact" }], places: {} },
   };
-  const off = filterGraph(g, defaultToggles);
-  const on = filterGraph(g, { ...defaultToggles, showHidden: true });
+  const off = filterGraph(g, withDeps);
+  const on = filterGraph(g, { ...withDeps, showHidden: true });
   assert.deepEqual(on.extra, ["t#2"]);
   const bundle = on.edges.find((e) => e.id === "repo:r->t")!;
   assert.equal(bundle.members?.length, 2);
@@ -916,4 +924,96 @@ test("refit puts a dragged node at its saved place, and moves no other node up o
     else if (n.id !== "o/app") assert.deepEqual([n.x, n.y], [was.get(n.id)!.x, was.get(n.id)!.y], n.id);
   }
   assert.ok(moved.nodes.find((n) => n.id === "o/app")!.w >= 400 + 260, "the box fits the card");
+});
+
+test("the default view drops a repo box that only repo edges bring in, and Show repo deps brings it back", () => {
+  const g = linkedFixture();
+  const quiet = filterGraph(g, defaultToggles);
+  // sio/nex has a card that a PR edge reaches, so it stays.
+  assert.deepEqual(quiet.repos.map((r) => r.id), ["ce/nex", "sio/nex"]);
+  assert.deepEqual(ids(quiet), ["likely:sio/nex#529->ce/nex#227"]);
+  assert.ok(quiet.repos.every((r) => quiet.prs.some((p) => p.repo === r.id)), "each box has a card");
+
+  const deps = filterGraph(g, withDeps);
+  assert.deepEqual(deps.repos.map((r) => r.id), ["ce/nex", "sio/nex", "sio/podman"]);
+  assert.deepEqual(ids(deps), ["likely:sio/nex#529->ce/nex#227", "repo:sio/podman->ce/nex"]);
+  assert.equal(noteOf(deps.edges.find((e) => e.kind === "repo")!), "#227");
+
+  // The other scopes keep their repo edges.
+  assert.ok(ids(filterGraph(g, t({ scope: "mine" }))).includes("repo:sio/podman->ce/nex"));
+  assert.notEqual(layoutKey(g, withDeps), layoutKey(g, defaultToggles));
+});
+
+test("a pile maps its edges as before when repo edges are off, and a repo edge to it names the bumping PR", () => {
+  const g = stackFixture();
+  g.repos.push({ id: "o/dep", name: "o/dep" });
+  g.edges.push(
+    { from: "o/dep", to: "o/app#101", kind: "repo", module: "github.com/o/dep", version: "v2", bumped: true },
+    { from: "o/dep", to: "o/app#102", kind: "repo", module: "github.com/o/dep", version: "v1" },
+  );
+  const quiet = filterGraph(g, defaultToggles);
+  assert.ok(!quiet.repos.some((r) => r.id === "o/dep"));
+  assert.deepEqual(ids(quiet), ["exact:o/lib#5->o/app#stack-9", "manual:o/app#stack-9->o/other#7"]);
+  assert.equal(noteOf(quiet.edges[0]), "#101, #103");
+
+  const deps = filterGraph(g, withDeps);
+  const repo = deps.edges.find((e) => e.id === "repo:o/dep->o/app")!;
+  assert.deepEqual(repo.members?.map((m) => m.pr), ["o/app#101", "o/app#102"]);
+  assert.equal(noteOf(repo), "#101");
+  assert.ok(ids(deps).includes("exact:o/lib#5->o/app#stack-9"));
+});
+
+test("with Exact only, a bumped repo edge stands for the likely edge that the mapping drops, without Show repo deps", () => {
+  const g = linkedFixture();
+  const v = filterGraph(g, { ...defaultToggles, mapping: "exact" });
+  assert.deepEqual(v.prs.map((p) => p.id), ["ce/nex#227"]);
+  assert.deepEqual(ids(v), ["repo:sio/nex->ce/nex"]);
+  assert.equal(noteOf(v.edges[0]), "#227");
+});
+
+test("Show repo deps applies only with scope linked and a mapping other than repo", () => {
+  assert.equal(repoDepsApplies(defaultToggles), true);
+  assert.equal(repoDepsApplies({ ...defaultToggles, mapping: "exact" }), true);
+  assert.equal(repoDepsApplies({ ...defaultToggles, mapping: "repo" }), false);
+  assert.equal(repoDepsApplies({ ...defaultToggles, scope: "mine" }), false);
+});
+
+test("a saved place goes on after ELK: a route to a moved node bends to it, and its label moves with it", async () => {
+  const g = stackFixture();
+  const v = filterGraph(g, defaultToggles);
+  const base = await layout(v, {});
+  const pile = base.nodes.find((n) => n.id === SID)!;
+  const moved = await layout(v, { [SID]: { parent: "o/app", x: pile.x, y: pile.y + 150 } });
+  const at = absPlaces(moved.nodes);
+  const s = moved.nodes.find((n) => n.id === SID)!;
+  assert.equal(s.y, pile.y + 150);
+  const id = "exact:o/lib#5->o/app#stack-9";
+  const r = moved.routes[id];
+  assert.ok(r, "the route bends, so the page does not draw a curve");
+  assert.deepEqual(r.points.at(-1), { x: at.get(SID)!.x + s.w, y: at.get(SID)!.y + s.ports![inPort(id)] });
+  assert.ok(orthogonal(r.points));
+  const l = r.label!;
+  assert.ok(
+    r.points.some((p, i) => i > 0 && Math.abs(p.y - r.points[i - 1].y) < 0.5 && Math.abs(p.y - (l.y + l.h + 2)) < 0.5),
+    "the label sits just above the route",
+  );
+});
+
+test("a bent route that would run through its own end nodes goes, and the page draws a curve", async () => {
+  const deps = ["d/a", "d/b"];
+  const g: Graph = {
+    me: "me",
+    repos: [{ id: "t/app", name: "t/app" }, ...deps.map((id) => ({ id, name: id }))],
+    stacks: [],
+    prs: [pr("t/app", 1, "mine")],
+    edges: deps.map((from) => ({ from, to: "t/app#1", kind: "repo" as const, module: from, version: "v1", bumped: true })),
+    edits: { manual: [], hidden: [], places: {} },
+  };
+  const v = filterGraph(g, withDeps);
+  assert.ok((await layout(v, {})).routes["repo:d/a->t/app"]);
+  // Box d/a goes far to the left of t/app, which depends on it. A bend would
+  // run level through t/app into its right side.
+  const l = await layout(v, { "d/a": { parent: "", x: -900, y: 600 } });
+  assert.equal(l.routes["repo:d/a->t/app"], undefined);
+  assert.ok(l.routes["repo:d/b->t/app"], "the other route stays");
 });

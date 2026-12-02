@@ -12,9 +12,19 @@ export type Mapping = "repo" | "exact" | "likely";
 
 // showIdle: also show the PRs that the menu hides as idle.
 // mentions: also show the body edges whose sentence does not say that the PR waits.
-export type Toggles = { scope: Scope; mapping: Mapping; showHidden: boolean; showIdle: boolean; mentions: boolean };
+// repoDeps: with scope linked, also show the repo edges, and the boxes and
+// PRs that only they bring in. The other scopes and the mapping "repo"
+// always show repo edges.
+export type Toggles = { scope: Scope; mapping: Mapping; showHidden: boolean; showIdle: boolean; mentions: boolean; repoDeps: boolean };
 
-export const defaultToggles: Toggles = { scope: "linked", mapping: "likely", showHidden: false, showIdle: false, mentions: false };
+export const defaultToggles: Toggles = {
+  scope: "linked",
+  mapping: "likely",
+  showHidden: false,
+  showIdle: false,
+  mentions: false,
+  repoDeps: false,
+};
 
 // Member is one PR that a repo edge reaches. A repo edge runs from box to box
 // and stands for the repo edges of its members.
@@ -98,6 +108,12 @@ export function unhideEdits(e: ViewEdge): GraphEdit[] {
   return autoEdges(e).map((a) => ({ op: "unhide_edge", ...a }));
 }
 
+// repoDepsApplies says whether Show repo deps changes the view: only with
+// scope linked, and a mapping other than repo.
+export function repoDepsApplies(t: Toggles): boolean {
+  return t.scope === "linked" && t.mapping !== "repo";
+}
+
 // filterGraph gives the part of g that the toggles show. Fanned holds the
 // IDs of the stacks that show as a column. Any other stack shows as a pile.
 // An idle PR that does not show takes its edges with it.
@@ -115,6 +131,14 @@ export function filterGraph(g: Graph, t: Toggles, fanned: ReadonlySet<string> = 
   // The server sends an exact and a likely edge when both apply. Show one.
   const exact = new Set(auto.filter((e) => e.kind === "exact").map((e) => pair(e.from, e.to)));
   auto = auto.filter((e) => !(e.kind === "likely" && exact.has(pair(e.from, e.to))));
+  if (repoDepsApplies(t) && !t.repoDeps) {
+    // A repo edge stays when it stands for a likely edge that the mapping drops.
+    const repoOfPR = new Map(g.prs.map((p) => [p.id, p.repo]));
+    const standIn = new Set(
+      kinds.includes("likely") ? [] : g.edges.filter((e) => e.kind === "likely").map((e) => pair(repoOfPR.get(e.from) ?? "", e.to)),
+    );
+    auto = auto.filter((e) => e.kind !== "repo" || standIn.has(pair(e.from, e.to)));
+  }
   const isHidden = (kind: string, from: string, to: string) => hidden.has(edgeID(kind, from, to));
 
   const manual = g.edits.manual.filter(
@@ -347,15 +371,24 @@ export function shownMembers(e: ViewEdge, extra: ReadonlySet<string>): Member[] 
   return (e.members ?? []).filter((m) => !extra.has(m.pr));
 }
 
-// noteOf gives the label of a box edge: the number of shown PRs it stands
-// for, or "bumped" for one bumped PR.
+// noteOf gives the label of an edge. A box edge names the shown PRs that
+// bump the pin, such as "#227, #230", or counts them when there are more
+// than two. A box edge that no shown PR bumps has no label.
 export function noteOf(e: ViewEdge, extra: ReadonlySet<string> = new Set()): string {
   if (e.hidden) return "";
   if (e.note) return e.note;
   if (e.kind !== "repo") return "";
-  const shown = shownMembers(e, extra);
-  if (shown.length > 1) return `${shown.length} PRs`;
-  return shown[0]?.bumped ? "bumped" : "";
+  const bumps = shownMembers(e, extra).filter((m) => m.bumped);
+  if (bumps.length > 2) return `${bumps.length} PRs`;
+  const num = (m: Member) => Number(m.pr.slice(m.pr.lastIndexOf("#") + 1));
+  return [...bumps].sort((a, b) => num(a) - num(b)).map((m) => `#${num(m)}`).join(", ");
+}
+
+// pinsOf gives the tooltip of a box edge: one line for each shown PR that pins the repo.
+export function pinsOf(e: ViewEdge, extra: ReadonlySet<string> = new Set()): string {
+  return shownMembers(e, extra)
+    .map((m) => `${m.pr}: ${m.module} ${m.version}${m.bumped ? " (bumped)" : ""}`)
+    .join("\n");
 }
 
 export const NOTE = { h: 14, letter: 6, pad: 10 };
@@ -613,24 +646,22 @@ function stackCards(s: StackView, portsFor: (id: string, top: number) => Record<
   return { ...stackSize(shown.length, s.folded), cards };
 }
 
-// placeNodes joins ELK's result and the saved places. A saved place wins when
-// its parent is still the node's parent. A card or a stack stays below its
-// box's header, so it does not cover the header's handles. One that neither
-// has a place goes below the others of its box, and such a box goes below
-// the other boxes, so it does not move them. Each repo box then fits its
-// name, its ports, its cards and its stacks.
+// placeNodes gives the places of ELK's result. Refit puts the saved places
+// on after it. A card or a stack stays below its box's header, so it does
+// not cover the header's handles. One that ELK did not lay out, as it shows
+// only for a hidden edge, goes below the others of its box, and such a box
+// goes below the other boxes, so it does not move them. Each repo box then
+// fits its name, its ports, its cards and its stacks.
 // The cards of a stack do not move on their own: a folded stack shows its
 // top card, and a fanned stack shows a column of cards.
 // Each node comes before the nodes in it, as React Flow needs.
-export function placeNodes(v: View, laid: ElkNode, places: Record<string, Place>): Laid[] {
+export function placeNodes(v: View, laid: ElkNode): Laid[] {
   const elk = new Map<string, ElkNode>();
   for (const r of laid.children ?? []) {
     elk.set(r.id, r);
     for (const c of r.children ?? []) elk.set(c.id, c);
   }
-  const at = (id: string, parent: string) => {
-    const p = places[id];
-    if (p && p.parent === parent) return { x: p.x, y: p.y };
+  const at = (id: string) => {
     const n = elk.get(id);
     return n && { x: n.x ?? 0, y: n.y ?? 0 };
   };
@@ -651,7 +682,7 @@ export function placeNodes(v: View, laid: ElkNode, places: Record<string, Place>
     const groups = new Map<string, Laid[]>();
     const lone: typeof items = [];
     for (const item of items) {
-      const xy = at(item.id, r.id);
+      const xy = at(item.id);
       if (!xy) {
         lone.push(item);
         continue;
@@ -680,7 +711,7 @@ export function placeNodes(v: View, laid: ElkNode, places: Record<string, Place>
     const box = elk.get(r.id);
     const w = Math.max(boxWidth(r.name), box?.width ?? 0, ...tops.map((c) => c.x + c.w + PAD));
     const h = Math.max(EMPTY.h, box?.height ?? 0, ...tops.map((c) => c.y + c.h + PAD));
-    const xy = at(r.id, "");
+    const xy = at(r.id);
     (xy ? placed : late).push([{ id: r.id, ...(xy ?? { x: 0, y: 0 }), w, h, ports: portsOf(box) }, ...list.flat()]);
   }
 
@@ -790,6 +821,18 @@ function crosses(points: XY[], r: Rect): boolean {
     if (x0 < r.x + r.w - 1 && x1 > r.x + 1 && y0 < r.y + r.h - 1 && y1 > r.y + 1) return true;
   }
   return false;
+}
+
+// labelOn puts a label of the size of l just above the longest level
+// segment of a route, as ELK puts labels.
+function labelOn(points: XY[], l: Rect): Rect {
+  let best = { x: points[0].x, y: points[0].y, len: -1 };
+  for (let i = 0; i + 1 < points.length; i++) {
+    const [u, v] = [points[i], points[i + 1]];
+    const len = Math.abs(u.x - v.x);
+    if (Math.abs(u.y - v.y) < 0.5 && len > best.len) best = { x: (u.x + v.x) / 2, y: u.y, len };
+  }
+  return { x: best.x - l.w / 2, y: best.y - l.h - 2, w: l.w, h: l.h };
 }
 
 // refit gives the places of next from the places of prev without ELK. Next
@@ -921,8 +964,16 @@ export function refit(prev: Placed, next: View, places: Record<string, Place>): 
     if (!close(points[0], a)) points = bendEnd([...points].reverse(), a, -1).reverse();
     const own = new Set([...line(e.from), ...line(e.to)]);
     if (changedRect.some((n) => !own.has(n.id) && crosses(points, rectOf(n)))) continue;
-    // The label stays only on a route that did not change.
-    routes[e.id] = points === r.points && prev.routes[e.id] ? r : { points, ...(prev.routes[e.id] ? { label: r.label } : {}) };
+    if (points === r.points && prev.routes[e.id]) {
+      routes[e.id] = r;
+      continue;
+    }
+    // Only the first and the last leg of a bent route may touch its own ends,
+    // and they leave to the left and come in from the right, from outside.
+    const n = points.length;
+    const wrong = points[1].x > points[0].x + 0.5 || points[n - 2].x < points[n - 1].x - 0.5;
+    if (wrong || [f, t].some((n) => crosses(points.slice(1, -1), rectOf(n)))) continue;
+    routes[e.id] = { points, ...(r.label ? { label: labelOn(points, r.label) } : {}) };
   }
   return { view: next, nodes: list, routes, places };
 }

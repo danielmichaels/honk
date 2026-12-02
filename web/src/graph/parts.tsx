@@ -10,7 +10,7 @@ import {
   type Node,
   type NodeProps,
 } from "@xyflow/react";
-import { fitRoute, noteOf, roundPath, shownMembers, STACK, type Route, type StackView, type ViewEdge } from "./model.ts";
+import { fitRoute, noteOf, pinsOf, roundPath, STACK, type Route, type StackView, type ViewEdge } from "./model.ts";
 import type { PRNode } from "./types.ts";
 
 // ports holds the y of each port handle, by handle ID.
@@ -164,9 +164,9 @@ export function DepEdgeView(p: EdgeProps<DepEdge>) {
   const note = e ? noteOf(e, extra) : "";
   return (
     <>
-      {e?.quote ? (
+      {e?.quote || e?.members ? (
         <g>
-          <title>{`“${e.quote}”`}</title>
+          <title>{e.quote ? `“${e.quote}”` : pinsOf(e, extra)}</title>
           <BaseEdge path={path} markerEnd={p.markerEnd} interactionWidth={14} />
         </g>
       ) : (
@@ -180,7 +180,7 @@ export function DepEdgeView(p: EdgeProps<DepEdge>) {
             title={
               e?.under
                 ? e.under.map((u) => `${u.from} → ${u.to}`).join("\n")
-                : e && shownMembers(e, extra).map((m) => `${m.pr}: ${m.module} ${m.version}${m.bumped ? " (bumped)" : ""}`).join("\n")
+                : e && pinsOf(e, extra)
             }
           >
             {note}

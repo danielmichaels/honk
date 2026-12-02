@@ -27,6 +27,7 @@ import {
   pruneFanned,
   refit,
   removeEdits,
+  repoDepsApplies,
   unhideEdits,
   type PileStart,
   type Mapping,
@@ -440,6 +441,16 @@ function GraphPage() {
             />
             Show idle
           </label>
+          {repoDepsApplies(toggles) && (
+            <label title="Show the repos that the PRs pin in go.mod, as edges from box to box">
+              <input
+                type="checkbox"
+                checked={toggles.repoDeps}
+                onChange={(e) => setToggles({ ...toggles, repoDeps: e.target.checked })}
+              />
+              Show repo deps
+            </label>
+          )}
           <label title="Show the PRs that a PR body names without saying that the PR waits on them">
             <input
               type="checkbox"
@@ -483,8 +494,7 @@ function GraphPage() {
               <Panel position="bottom-left" className="legend">
                 {(
                   [
-                    "repo",
-                    "bumped",
+                    ...(!repoDepsApplies(toggles) || toggles.repoDeps ? (["repo", "bumped"] as const) : []),
                     "exact",
                     "likely",
                     "body",
