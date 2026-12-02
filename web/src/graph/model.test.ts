@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout } from "./layout.ts";
-import { autoEdges, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, PAD, pileMoves, pruneFanned, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Rect, type Toggles } from "./model.ts";
+import { autoEdges, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles } from "./model.ts";
 import type { Graph, PRNode } from "./types.ts";
 
 const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
@@ -684,4 +684,236 @@ test("with Show hidden, a folded stack can unhide a hidden edge between its memb
   assert.deepEqual(unhideEdits(s.inner!), [{ op: "unhide_edge", from: "o/app#102", to: "o/app#101", kind: "body" }]);
   // Fanned, the hidden edge shows between the cards, as before.
   assert.ok(ids(filterGraph(g, { ...defaultToggles, showHidden: true }, fanOut)).includes("body:o/app#102->o/app#101"));
+});
+
+// fanFixture lays out the stack fixture folded, with card #200 under the
+// pile in its box, and box o/other right under box o/app.
+async function fanFixture(): Promise<{ g: Graph; folded: Placed }> {
+  const g = stackFixture();
+  g.prs.push(pr("o/app", 200, "mine"));
+  g.edges.push({ from: "o/lib#5", to: "o/app#200", kind: "exact", module: "m", version: "v" });
+  const view = filterGraph(g, defaultToggles);
+  const { nodes, routes } = await layout(view, {});
+  const at = new Map(nodes.map((n) => [n.id, n]));
+  const app = at.get("o/app")!;
+  const pile = at.get(SID)!;
+  const card = at.get("o/app#200")!;
+  Object.assign(card, { x: pile.x, y: pile.y + pile.h + 16 });
+  app.h = Math.max(app.h, card.y + card.h + PAD);
+  const other = at.get("o/other")!;
+  Object.assign(other, { x: app.x + 20, y: app.y + app.h + 10 });
+  // Box o/lib stays beside o/app.
+  const lib = at.get("o/lib")!;
+  lib.x = Math.max(lib.x, app.x + app.w + 100);
+  // The routes from lib#5 start at its new place, and the one to #200 ends at its new place.
+  const libAbs = absPlaces(nodes).get("o/lib#5")!;
+  const cardAbs = absPlaces(nodes).get("o/app#200")!;
+  for (const [id, r] of Object.entries(routes)) {
+    const e = view.edges.find((e) => e.id === id)!;
+    if (e.from !== "o/lib#5") continue;
+    const s = { x: libAbs.x, y: libAbs.y + nodes.find((n) => n.id === "o/lib#5")!.ports![outPort(id)] };
+    if (e.to === "o/app#200") {
+      // A route as ELK draws it: level out of lib#5, down between the boxes, and level into #200.
+      const t = { x: cardAbs.x + card.w, y: cardAbs.y + card.ports![inPort(id)] };
+      const x = (app.x + app.w + libAbs.x) / 2;
+      routes[id] = { points: [s, { x, y: s.y }, { x, y: t.y }, t] };
+    } else routes[id] = { points: bendEnd([...r.points].reverse(), s, -1).reverse() };
+  }
+  return { g, folded: { view, nodes, routes } };
+}
+
+const absPlaces = (nodes: Laid[]) => {
+  const abs = new Map<string, { x: number; y: number }>();
+  for (const n of nodes) {
+    const p = n.parent === undefined ? { x: 0, y: 0 } : abs.get(n.parent)!;
+    abs.set(n.id, { x: p.x + n.x, y: p.y + n.y });
+  }
+  return abs;
+};
+
+test("a fan grows the pile down, and moves only the nodes below it", async () => {
+  const { g, folded } = await fanFixture();
+  const fanned = refit(folded, filterGraph(g, defaultToggles, fanOut), {});
+  const before = absPlaces(folded.nodes);
+  const after = absPlaces(fanned.nodes);
+  const was = new Map(folded.nodes.map((n) => [n.id, n]));
+  const now = new Map(fanned.nodes.map((n) => [n.id, n]));
+  const d = now.get(SID)!.h - was.get(SID)!.h;
+  assert.ok(d > 0);
+  assert.deepEqual(now.get(SID)!.y, was.get(SID)!.y, "the pile keeps its top");
+  assert.equal(now.get("o/app#200")!.y, was.get("o/app#200")!.y + d, "a card under the pile moves down by as much");
+  assert.equal(now.get("o/app")!.h, was.get("o/app")!.h + d, "the box grows by as much");
+  assert.equal(now.get("o/other")!.y, was.get("o/other")!.y + d, "a box under the box moves down by as much");
+  const below = new Set(["o/app#200", "o/other", "o/other#7"]);
+  for (const [id, p] of before) {
+    if (below.has(id) || id.startsWith("o/app#10")) continue;
+    assert.deepEqual(after.get(id), p, `${id} keeps its place`);
+  }
+  // The column of cards, bottom first.
+  assert.deepEqual(fanned.nodes.filter((n) => n.parent === SID).map((n) => n.id), ["o/app#102", "o/app#101", "o/app#103"]);
+
+  // Fold again: the pile shrinks, and nothing moves up.
+  const back = refit(fanned, filterGraph(g, defaultToggles), {});
+  const again = new Map(back.nodes.map((n) => [n.id, n]));
+  assert.equal(again.get(SID)!.h, was.get(SID)!.h);
+  assert.equal(again.get(SID)!.w, now.get(SID)!.w, "a fold does not widen the pile");
+  for (const [id, p] of absPlaces(fanned.nodes)) if (absPlaces(back.nodes).has(id)) assert.deepEqual(absPlaces(back.nodes).get(id), p, id);
+  assert.deepEqual(back.nodes.filter((n) => n.parent === SID).map((n) => n.id), ["o/app#102"]);
+});
+
+// orthogonal says whether each segment of a route is level or upright.
+const orthogonal = (points: { x: number; y: number }[]) =>
+  points.slice(1).every((q, i) => Math.abs(q.x - points[i].x) < 0.5 || Math.abs(q.y - points[i].y) < 0.5);
+
+test("after a fan, routes to moved ends bend their last leg to the new ports, and other routes stay", async () => {
+  const { g, folded } = await fanFixture();
+  const next = filterGraph(g, defaultToggles, fanOut);
+  const fanned = refit(folded, next, {});
+  const now = new Map(fanned.nodes.map((n) => [n.id, n]));
+  const abs = absPlaces(fanned.nodes);
+  const lib = folded.nodes.find((n) => n.id === "o/lib#5")!;
+  const into = "exact:o/lib#5->o/app#103";
+  const card = now.get("o/app#103")!;
+  assert.ok(card.ports![inPort(into)] > 0 && card.ports![inPort(into)] < card.h, "the card has a port for its edge");
+  // At lib#5 the edge takes the port of the folded edge that it came from.
+  assert.equal(now.get("o/lib#5")!.ports![outPort(into)], lib.ports![outPort("exact:o/lib#5->o/app#stack-9")]);
+
+  const end = (id: string, to: string) => ({ x: abs.get(to)!.x + now.get(to)!.w, y: abs.get(to)!.y + now.get(to)!.ports![inPort(id)] });
+  for (const [id, to] of [
+    [into, "o/app#103"],
+    ["exact:o/lib#5->o/app#200", "o/app#200"],
+  ]) {
+    const r = fanned.routes[id];
+    assert.ok(r, `${id} keeps a route`);
+    assert.deepEqual(r.points.at(-1), end(id, to), `${id} ends on its new port`);
+    assert.ok(orthogonal(r.points), `${id} stays orthogonal`);
+    // The route keeps the start of the old route, at lib#5.
+    const base = folded.routes[id] ?? folded.routes["exact:o/lib#5->o/app#stack-9"];
+    assert.deepEqual(r.points[0], base.points[0]);
+  }
+  const moved = new Set(["o/app#200", "o/other", "o/other#7", ...next.stacks[0].members]);
+  for (const [id, r] of Object.entries(fanned.routes)) {
+    const e = next.edges.find((e) => e.id === id)!;
+    if (!moved.has(e.from) && !moved.has(e.to) && e.to !== SID) assert.equal(r, folded.routes[id], `${id} keeps its route`);
+  }
+});
+
+test("bendEnd keeps a route up to its last upright leg and runs level into the new end", () => {
+  const pts = [
+    { x: 300, y: 10 },
+    { x: 200, y: 10 },
+    { x: 200, y: 50 },
+    { x: 100, y: 50 },
+  ];
+  assert.deepEqual(bendEnd(pts, { x: 100, y: 90 }, 1), [
+    { x: 300, y: 10 },
+    { x: 200, y: 10 },
+    { x: 200, y: 90 },
+    { x: 100, y: 90 },
+  ]);
+  // A straight route gets a new elbow next to the end.
+  const bent = bendEnd([pts[0], { x: 100, y: 10 }], { x: 100, y: 60 }, 1);
+  assert.ok(orthogonal(bent));
+  assert.deepEqual(bent.at(-1), { x: 100, y: 60 });
+});
+
+test("a kept route that a grown pile now covers goes", async () => {
+  const { g, folded } = await fanFixture();
+  // Box o/other goes far to the right, so nothing pushes it, and lib#5 gets an edge to other#7.
+  const other = folded.nodes.find((n) => n.id === "o/other")!;
+  other.x += 2000;
+  g.edits.manual.push({ from: "o/lib#5", to: "o/other#7" });
+  const id = "manual:o/lib#5->o/other#7";
+  const view = filterGraph(g, defaultToggles);
+  const abs = absPlaces(folded.nodes);
+  const lib = folded.nodes.find((n) => n.id === "o/lib#5")!;
+  const card = folded.nodes.find((n) => n.id === "o/other#7")!;
+  lib.ports = { ...lib.ports, [outPort(id)]: 10 };
+  card.ports = { ...card.ports, [inPort(id)]: 10 };
+  // The route runs under the folded pile, where the fanned pile will be.
+  const pile = abs.get(SID)!;
+  const y = pile.y + folded.nodes.find((n) => n.id === SID)!.h + 8;
+  const s = { x: abs.get("o/lib#5")!.x, y: abs.get("o/lib#5")!.y + 10 };
+  const t = { x: abs.get("o/other#7")!.x + card.w, y: abs.get("o/other#7")!.y + 10 };
+  const x = pile.x - 30;
+  const points = [s, { x, y: s.y }, { x, y }, { x: t.x + 20, y }, { x: t.x + 20, y: t.y }, t];
+  const prev: Placed = { ...folded, view, routes: { ...folded.routes, [id]: { points } } };
+  const kept = refit(prev, view, {});
+  assert.ok(kept.routes[id], "a refit with no change keeps the route");
+  const fanned = refit(prev, filterGraph(g, defaultToggles, fanOut), {});
+  assert.equal(fanned.routes[id], undefined);
+});
+
+test("saved places apply once: a poll does not move back a node that a fan pushed down", async () => {
+  const { g, folded } = await fanFixture();
+  const c = folded.nodes.find((n) => n.id === "o/app#200")!;
+  const o = folded.nodes.find((n) => n.id === "o/other")!;
+  const places = { "o/app#200": { parent: "o/app", x: c.x, y: c.y }, "o/other": { parent: "", x: o.x, y: o.y } };
+  const start: Placed = { ...folded, places };
+  const fanned = refit(start, filterGraph(g, defaultToggles, fanOut), places);
+  const poll = refit(fanned, filterGraph(structuredClone(g), defaultToggles, fanOut), places);
+  for (const id of ["o/app#200", "o/other"]) {
+    const f = fanned.nodes.find((n) => n.id === id)!;
+    assert.ok(f.y > (id === "o/other" ? o.y : c.y), `${id} moved down`);
+    assert.equal(poll.nodes.find((n) => n.id === id)!.y, f.y, `${id} stays down after a poll`);
+  }
+});
+
+test("a push in a box carries on to the nodes under the nodes that it moved", async () => {
+  const { g, folded } = await fanFixture();
+  g.prs.push(pr("o/app", 201, "mine"));
+  g.edges.push({ from: "o/lib#5", to: "o/app#201", kind: "exact", module: "m", version: "v" });
+  const view = filterGraph(g, defaultToggles);
+  const { nodes, routes } = await layout(view, {});
+  const at = new Map(nodes.map((n) => [n.id, n]));
+  const pile = at.get(SID)!;
+  // #200 is under the pile. #201 is under #200, but beside the pile.
+  Object.assign(at.get("o/app#200")!, { x: pile.x + 200, y: pile.y + pile.h + 16 });
+  Object.assign(at.get("o/app#201")!, { x: pile.x + 420, y: pile.y + pile.h + 16 + 80 });
+  const app = at.get("o/app")!;
+  app.w = Math.max(app.w, pile.x + 420 + 260 + PAD);
+  app.h = Math.max(app.h, pile.y + pile.h + 16 + 80 + 76 + PAD);
+  for (const n of nodes) if (n.parent === undefined && n.id !== "o/app") n.x = Math.max(n.x, app.x + app.w + 100);
+  const f = new Map(refit({ view, nodes, routes }, filterGraph(g, defaultToggles, fanOut), {}).nodes.map((n) => [n.id, n]));
+  const a = f.get("o/app#200")!;
+  const b = f.get("o/app#201")!;
+  assert.ok(a.y > at.get("o/app#200")!.y, "#200 moved down");
+  assert.ok(b.y >= a.y + a.h, "#201 moved down out of its way");
+  void folded;
+});
+
+test("a fold spreads the box's ports over the box when the box shrinks", async () => {
+  const { g } = await fanFixture();
+  const view = filterGraph(g, defaultToggles, fanOut);
+  const { nodes, routes } = await layout(view, {});
+  const app = nodes.find((n) => n.id === "o/app")!;
+  // Give the box a port low on its side, as ELK does for a tall box.
+  app.ports = { ...app.ports, "in:x": app.h - 20 };
+  const folded = refit({ view, nodes, routes }, filterGraph(g, defaultToggles), {});
+  const box = folded.nodes.find((n) => n.id === "o/app")!;
+  assert.ok(box.h < app.h, "the box shrank");
+  assert.ok(Object.values(box.ports!).every((y) => y <= box.h - PAD), "each port is on the box");
+});
+
+test("a fan, a drag and a poll do not change the layout key; a new PR does", () => {
+  const g = stackFixture();
+  const k = layoutKey(g, defaultToggles);
+  assert.equal(layoutKey({ ...g, edits: { ...g.edits, places: { [SID]: { parent: "o/app", x: 1, y: 2 } } } }, defaultToggles), k);
+  assert.equal(layoutKey(structuredClone(g), defaultToggles), k);
+  g.prs.push(pr("o/app", 300, "mine"));
+  g.edges.push({ from: "o/lib#5", to: "o/app#300", kind: "exact", module: "m", version: "v" });
+  assert.notEqual(layoutKey(g, defaultToggles), k);
+});
+
+test("refit puts a dragged node at its saved place, and moves no other node up or sideways", async () => {
+  const { g, folded } = await fanFixture();
+  const places = { "o/app#200": { parent: "o/app", x: 400, y: 300 } };
+  const moved = refit(folded, filterGraph(g, defaultToggles), places);
+  const was = new Map(folded.nodes.map((n) => [n.id, n]));
+  for (const n of moved.nodes) {
+    if (n.id === "o/app#200") assert.deepEqual([n.x, n.y], [400, 300]);
+    else if (n.id === "o/other") assert.ok(n.y >= was.get(n.id)!.y && n.x === was.get(n.id)!.x, "the grown box pushes the box under it down");
+    else if (n.id !== "o/app") assert.deepEqual([n.x, n.y], [was.get(n.id)!.x, was.get(n.id)!.y], n.id);
+  }
+  assert.ok(moved.nodes.find((n) => n.id === "o/app")!.w >= 400 + 260, "the box fits the card");
 });

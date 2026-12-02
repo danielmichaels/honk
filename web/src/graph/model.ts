@@ -319,9 +319,11 @@ export const STACK = { head: 26, pad: 8, gap: 24, layer: 4 };
 // stackSize gives the size of a stack that shows n cards.
 export function stackSize(n: number, folded: boolean): { w: number; h: number } {
   const { head, pad, gap, layer } = STACK;
-  if (folded) return { w: CARD.w + 2 * pad + 2 * layer, h: head + CARD.h + 2 * layer + pad };
+  // A folded and a fanned stack have the same width, so a fan does not widen the box.
+  const w = CARD.w + 2 * pad + 2 * layer;
+  if (folded) return { w, h: head + CARD.h + 2 * layer + pad };
   const k = Math.max(1, n);
-  return { w: CARD.w + 2 * pad, h: head + k * CARD.h + (k - 1) * gap + pad };
+  return { w, h: head + k * CARD.h + (k - 1) * gap + pad };
 }
 
 // cardTop gives the y of the i-th card in a stack.
@@ -595,6 +597,22 @@ function portsOf(n: ElkNode | undefined, owner = n?.id, top = 0): Record<string,
   return Object.fromEntries(mine.map((p) => [p.id.slice(owner!.length + 1), (p.y ?? 0) + (p.height ?? 0) / 2 - top]));
 }
 
+// stackCards gives the cards of a stack, and its size. portsFor gives the
+// ports of a card in a fanned stack, from the y of the card's top.
+function stackCards(s: StackView, portsFor: (id: string, top: number) => Record<string, number> | undefined): { w: number; h: number; cards: Laid[] } {
+  const shown = s.folded ? s.members.slice(0, 1) : s.members;
+  const cards = shown.map((id, i) => ({
+    id,
+    parent: s.id,
+    x: STACK.pad,
+    y: cardTop(i),
+    w: CARD.w,
+    h: CARD.h,
+    ports: s.folded ? undefined : portsFor(id, cardTop(i)),
+  }));
+  return { ...stackSize(shown.length, s.folded), cards };
+}
+
 // placeNodes joins ELK's result and the saved places. A saved place wins when
 // its parent is still the node's parent. A card or a stack stays below its
 // box's header, so it does not cover the header's handles. One that neither
@@ -618,21 +636,7 @@ export function placeNodes(v: View, laid: ElkNode, places: Record<string, Place>
   };
   const stackOf = new Map(v.stacks.flatMap((s) => s.members.map((m) => [m, s] as const)));
 
-  // inside gives the cards of a stack, and its size.
-  const inside = (s: StackView): { w: number; h: number; cards: Laid[] } => {
-    const n = elk.get(s.id);
-    const shown = s.folded ? s.members.slice(0, 1) : s.members;
-    const cards = shown.map((id, i) => ({
-      id,
-      parent: s.id,
-      x: STACK.pad,
-      y: cardTop(i),
-      w: CARD.w,
-      h: CARD.h,
-      ports: s.folded ? undefined : portsOf(n, id, cardTop(i)),
-    }));
-    return { ...stackSize(shown.length, s.folded), cards };
-  };
+  const inside = (s: StackView) => stackCards(s, (id, top) => portsOf(elk.get(s.id), id, top));
 
   const placed: Laid[][] = [];
   const late: Laid[][] = [];
@@ -719,4 +723,220 @@ export function pileMoves(start: PileStart, moves: Move[]): Move[] {
 export function pruneFanned(fanned: ReadonlySet<string>, g: Graph): Set<string> {
   const ids = new Set(g.stacks.map((s) => s.id));
   return new Set([...fanned].filter((id) => ids.has(id)));
+}
+
+// Placed is a view with the places of its nodes and the routes of its
+// edges. Places holds the saved places that it applied.
+export type Placed = { view: View; nodes: Laid[]; routes: Record<string, Route>; places?: Record<string, Place> };
+
+// absOf gives the place of each node on the canvas. A parent comes before its nodes.
+function absOf(nodes: Laid[]): Map<string, XY> {
+  const abs = new Map<string, XY>();
+  for (const n of nodes) {
+    const p = n.parent === undefined ? { x: 0, y: 0 } : (abs.get(n.parent) ?? { x: 0, y: 0 });
+    abs.set(n.id, { x: p.x + n.x, y: p.y + n.y });
+  }
+  return abs;
+}
+
+const overlapX = (a: { x: number; w: number }, b: { x: number; w: number }) => a.x < b.x + b.w && b.x < a.x + a.w;
+
+// push moves nodes down so that a node that grew or moved down does not
+// cover the nodes under it. A node under one keeps its gap to it, up to GAP,
+// so it moves down by as much as the node above it grew. Old gives the
+// height of each node before it grew. Push changes y, and nothing moves up.
+function push(nodes: Laid[], old: (n: Laid) => number) {
+  const shift = new Map<Laid, number>();
+  const byY = [...nodes].sort((a, b) => a.y - b.y);
+  for (const c of byY) {
+    let s = 0;
+    for (const b of byY) {
+      const bottom = b.y + old(b);
+      const moved = shift.get(b) ?? 0;
+      if (b === c || c.y < bottom || !overlapX(b, c) || (b.h <= old(b) && moved === 0)) continue;
+      s = Math.max(s, b.y + moved + b.h + Math.min(GAP, c.y - bottom) - c.y);
+    }
+    shift.set(c, s);
+  }
+  for (const [n, s] of shift) n.y += s;
+}
+
+// bendEnd moves the last point of an orthogonal route to t. It keeps the
+// route up to its last vertical segment, moves the end of that segment level
+// with t, and runs level into t. Side is 1 when the route comes to t from
+// the right, and -1 when it comes from the left.
+export function bendEnd(points: XY[], t: XY, side: 1 | -1): XY[] {
+  const last = points.length - 1;
+  for (let i = last; i >= 1; i--) {
+    const [a, b] = [points[i - 1], points[i]];
+    if (Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) >= 0.5) {
+      if (side * (b.x - t.x) <= 0) break;
+      return [...points.slice(0, i), { x: b.x, y: t.y }, { ...t }];
+    }
+  }
+  const a = points[last - 1] ?? points[0];
+  if (Math.abs(a.y - t.y) < 0.5 && side * (a.x - t.x) > 0) return [...points.slice(0, last), { ...t }];
+  const x = t.x + side * GAP;
+  return [...points.slice(0, last), { x, y: a.y }, { x, y: t.y }, { ...t }];
+}
+
+const near = (p: XY, q: XY) => Math.abs(p.x - q.x) < 0.5 && Math.abs(p.y - q.y) < 0.5;
+
+// crosses says whether a segment of the route runs through the rectangle.
+function crosses(points: XY[], r: Rect): boolean {
+  for (let i = 0; i + 1 < points.length; i++) {
+    const [u, v] = [points[i], points[i + 1]];
+    const [x0, x1, y0, y1] = [Math.min(u.x, v.x), Math.max(u.x, v.x), Math.min(u.y, v.y), Math.max(u.y, v.y)];
+    if (x0 < r.x + r.w - 1 && x1 > r.x + 1 && y0 < r.y + r.h - 1 && y1 > r.y + 1) return true;
+  }
+  return false;
+}
+
+// refit gives the places of next from the places of prev without ELK. Next
+// must hold the same nodes as prev; only the fanned stacks and the saved
+// places may differ. A saved place applies only when it differs from the one
+// that prev applied, as after a drag. A stack that fans or folds grows or
+// shrinks down from its top. The nodes below it in its box move down when it
+// grows, and so do the boxes below its box. Nothing moves up or sideways.
+// An edge keeps its route. When an end moved, the route bends its last leg to
+// the new port. A route that then runs through a node that moved or changed
+// size goes, and the page draws a curve instead.
+export function refit(prev: Placed, next: View, places: Record<string, Place>): Placed {
+  const old = new Map(prev.nodes.map((n) => [n.id, n]));
+  const oldAbs = absOf(prev.nodes);
+  const was = new Map(prev.view.stacks.map((s) => [s.id, s]));
+  const stacks = new Map(next.stacks.map((s) => [s.id, s]));
+  const changed = new Set(
+    next.stacks.filter((s) => was.get(s.id)?.folded !== s.folded || String(was.get(s.id)?.members) !== String(s.members)).map((s) => s.id),
+  );
+  const edges = routed(next);
+
+  // sides gives a node one port for each routed edge that it ends, spread
+  // over the height of a card from top, in the order of the other ends.
+  const sides = (owner: string, top: number): Record<string, number> | undefined => {
+    const yOf = (id: string) => oldAbs.get(id)?.y ?? 0;
+    const out = edges.filter((e) => e.from === owner).sort((a, b) => yOf(a.to) - yOf(b.to));
+    const into = edges.filter((e) => e.to === owner).sort((a, b) => yOf(a.from) - yOf(b.from));
+    const ports: Record<string, number> = {};
+    out.forEach((e, j) => (ports[outPort(e.id)] = top + (CARD.h * (j + 1)) / (out.length + 1)));
+    into.forEach((e, j) => (ports[inPort(e.id)] = top + (CARD.h * (j + 1)) / (into.length + 1)));
+    return out.length + into.length > 0 ? ports : undefined;
+  };
+
+  const list: Laid[] = [];
+  for (const n of prev.nodes) {
+    if (n.parent !== undefined && changed.has(n.parent)) continue;
+    const m = { ...n };
+    list.push(m);
+    const s = stacks.get(n.id);
+    if (s && changed.has(s.id)) {
+      const { w, h, cards } = stackCards(s, (id) => sides(id, 0));
+      Object.assign(m, { w, h, ports: s.folded ? sides(s.id, STACK.head) : undefined });
+      list.push(...cards);
+    }
+  }
+  const at = new Map(list.map((n) => [n.id, n]));
+  const oldH = (n: Laid) => old.get(n.id)?.h ?? n.h;
+
+  // A saved place that prev did not apply is a drag. It wins.
+  for (const n of list) {
+    const p = places[n.id];
+    if (!p || p.parent !== (n.parent ?? "") || (n.parent !== undefined && stacks.has(n.parent))) continue;
+    const q = prev.places?.[n.id];
+    if (q && q.parent === p.parent && q.x === p.x && q.y === p.y) continue;
+    if (n.parent === undefined) Object.assign(n, { x: p.x, y: p.y });
+    else Object.assign(n, { x: Math.max(PAD, p.x), y: Math.max(HEADER, p.y) });
+  }
+
+  // In each box, a stack that grew pushes the nodes under it down, and they
+  // push the nodes under them. Then each box fits its nodes.
+  const tops = list.filter((n) => n.parent === undefined);
+  for (const box of tops) {
+    const kids = list.filter((n) => n.parent === box.id);
+    push(kids, oldH);
+    const h = Math.max(EMPTY.h, ...kids.map((c) => c.y + c.h + PAD));
+    box.w = Math.max(box.w, ...kids.map((c) => c.x + c.w + PAD));
+    // A box shrinks only by as much as its stacks shrank.
+    const shrink = kids.filter((c) => changed.has(c.id)).reduce((d, c) => d + Math.min(0, c.h - oldH(c)), 0);
+    box.h = Math.max(h, box.h + shrink);
+    // ELK spread the box's ports over its old height. Spread them over the new one.
+    const ys = Object.values(box.ports ?? {});
+    const low = Math.max(0, ...ys);
+    if (low > box.h - PAD) {
+      const k = (box.h - PAD) / low;
+      box.ports = Object.fromEntries(Object.entries(box.ports!).map(([id, y]) => [id, y * k]));
+    }
+  }
+  push(tops, oldH);
+
+  const abs = absOf(list);
+  const rectOf = (n: Laid): Rect => ({ ...abs.get(n.id)!, w: n.w, h: n.h });
+  const changedRect = list.filter((n) => {
+    const o = old.get(n.id);
+    const a = abs.get(n.id)!;
+    const b = oldAbs.get(n.id);
+    return !o || !b || !near(a, b) || o.w !== n.w || o.h !== n.h;
+  });
+
+  // A new edge to a stack that fanned or folded takes the port and the route
+  // of the edge that it came from at its other end.
+  const before = new Map(prev.view.edges.map((e) => [e.id, e]));
+  const source = new Map<string, string[]>();
+  for (const e of next.edges) {
+    if (before.has(e.id)) continue;
+    const ids = e.under ? e.under.map((u) => u.id) : prev.view.edges.filter((f) => f.under?.some((u) => u.id === e.id)).map((f) => f.id);
+    source.set(e.id, ids);
+  }
+  for (const e of edges) {
+    for (const [end, port] of [
+      [e.from, outPort],
+      [e.to, inPort],
+    ] as const) {
+      const n = at.get(end);
+      if (!n || n.ports?.[port(e.id)] !== undefined) continue;
+      const y = (source.get(e.id) ?? []).map((id) => n.ports?.[port(id)]).find((y) => y !== undefined);
+      if (y !== undefined) n.ports = { ...n.ports, [port(e.id)]: y };
+    }
+  }
+
+  // The ancestors of a node, and the node.
+  const line = (id: string): string[] => {
+    const n = at.get(id);
+    return n ? [id, ...(n.parent === undefined ? [] : line(n.parent))] : [id];
+  };
+  const routes: Record<string, Route> = {};
+  for (const e of edges) {
+    const r = prev.routes[e.id] ?? (source.get(e.id) ?? []).map((id) => prev.routes[id]).find((r) => r !== undefined);
+    const f = at.get(e.from);
+    const t = at.get(e.to);
+    const fy = f?.ports?.[outPort(e.id)];
+    const ty = t?.ports?.[inPort(e.id)];
+    if (!r || !f || !t || fy === undefined || ty === undefined) continue;
+    const a = { x: abs.get(f.id)!.x, y: abs.get(f.id)!.y + fy };
+    const b = { x: abs.get(t.id)!.x + t.w, y: abs.get(t.id)!.y + ty };
+    let points = r.points;
+    // An ELK route ends next to its port, as fitRoute allows.
+    const close = (p: XY, q: XY) => Math.abs(p.x - q.x) <= 4 && Math.abs(p.y - q.y) <= 4;
+    if (!close(points[points.length - 1], b)) points = bendEnd(points, b, 1);
+    if (!close(points[0], a)) points = bendEnd([...points].reverse(), a, -1).reverse();
+    const own = new Set([...line(e.from), ...line(e.to)]);
+    if (changedRect.some((n) => !own.has(n.id) && crosses(points, rectOf(n)))) continue;
+    // The label stays only on a route that did not change.
+    routes[e.id] = points === r.points && prev.routes[e.id] ? r : { points, ...(prev.routes[e.id] ? { label: r.label } : {}) };
+  }
+  return { view: next, nodes: list, routes, places };
+}
+
+// layoutKey gives what decides a full layout: the nodes and edges of the view
+// with every stack folded. A change of the fanned stacks or of the saved
+// places alone does not change it.
+export function layoutKey(g: Graph, t: Toggles): string {
+  const v = filterGraph(g, t);
+  return JSON.stringify([
+    v.repos.map((r) => r.id),
+    v.prs.map((p) => p.id),
+    v.stacks.map((s) => [s.id, s.members]),
+    v.edges.map((e) => [e.id, e.hidden, noteOf(e, new Set(v.extra))]),
+    v.extra,
+  ]);
 }

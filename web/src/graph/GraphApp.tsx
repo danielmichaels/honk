@@ -21,9 +21,11 @@ import {
   defaultToggles,
   filterGraph,
   inPort,
+  layoutKey,
   outPort,
   pileMoves,
   pruneFanned,
+  refit,
   removeEdits,
   unhideEdits,
   type PileStart,
@@ -119,7 +121,10 @@ function GraphPage() {
   const [error, setError] = useState<string>();
   const [toggles, setToggles] = useState<Toggles>(defaultToggles);
   const [fanned, setFanned] = useState<Set<string>>(loadFanned);
-  const [laid, setLaid] = useState<{ view: View } & Layout>();
+  const [laid, setLaid] = useState<{ view: View; key: string; places?: Graph["edits"]["places"] } & Layout>();
+  const laidRef = useRef(laid);
+  // Reset layout asks for a full layout, even when the nodes stay the same.
+  const [epoch, setEpoch] = useState(0);
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<DepEdge>([]);
   const [connecting, setConnecting] = useState(false);
@@ -211,16 +216,29 @@ function GraphPage() {
 
   const view = useMemo(() => graph && filterGraph(graph, toggles, fanned), [graph, toggles, fanned]);
 
+  const key = useMemo(() => graph && `${epoch}:${layoutKey(graph, toggles)}`, [graph, toggles, epoch]);
+
+  // ELK lays out the page again only when the nodes or edges change. A fan,
+  // a fold, a drag or a poll that changes nothing keeps the other nodes in place.
   useEffect(() => {
-    if (!view || !graph) return;
+    if (!view || !graph || !key) return;
+    const done = (l: NonNullable<typeof laid>) => {
+      laidRef.current = l;
+      setLaid(l);
+    };
+    const prev = laidRef.current;
+    if (prev?.key === key) {
+      done({ ...refit(prev, view, graph.edits.places), key });
+      return;
+    }
     let stale = false;
     layout(view, graph.edits.places)
-      .then((l) => !stale && setLaid({ view, ...l }))
+      .then((l) => !stale && done({ view, key, ...l, places: graph.edits.places }))
       .catch((e) => setError(`layout: ${e}`));
     return () => {
       stale = true;
     };
-  }, [view, graph]);
+  }, [view, graph, key]);
 
   useEffect(() => {
     if (!laid) return;
@@ -260,6 +278,7 @@ function GraphPage() {
   useEffect(() => {
     if (!laid) return;
     const extra = new Set(laid.view.extra);
+    const ports = new Map(laid.nodes.map((n) => [n.id, n.ports ?? {}]));
     // The top card of a folded stack lights the edges of the stack.
     const ends = new Set(focus === undefined ? [] : [focus]);
     for (const s of laid.view.stacks) if (s.folded && s.members[0] === focus) ends.add(s.id);
@@ -282,7 +301,8 @@ function GraphPage() {
           id: e.id,
           source: e.from,
           target: e.to,
-          ...(route ? { sourceHandle: outPort(e.id), targetHandle: inPort(e.id) } : {}),
+          ...(ports.get(e.from)?.[outPort(e.id)] !== undefined ? { sourceHandle: outPort(e.id) } : {}),
+          ...(ports.get(e.to)?.[inPort(e.id)] !== undefined ? { targetHandle: inPort(e.id) } : {}),
           ...(e.kind === "stack" ? { sourceHandle: "stack-out", targetHandle: "stack-in" } : {}),
           type: "dep",
           className: cls,
@@ -368,6 +388,7 @@ function GraphPage() {
   const resetLayout = useCallback(async () => {
     fitted.current = false;
     await edit({ op: "reset_places" });
+    setEpoch((n) => n + 1);
   }, [edit]);
 
   const selectedEdge = edges.find((e) => e.selected)?.data?.edge;

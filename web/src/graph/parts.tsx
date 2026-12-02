@@ -94,8 +94,9 @@ export function StackBox({ data: { stack, ports } }: NodeProps<StackBoxNode>) {
       {Array.from({ length: layers }, (_, i) => layers - i).map((k) => (
         <div key={k} className="pile-layer" style={{ left: STACK.pad + k * STACK.layer, top: STACK.head + k * STACK.layer }} />
       ))}
-      <Handle type="source" position={Position.Left} isConnectable={false} />
-      <Handle type="target" position={Position.Right} isConnectable={false} />
+      {/* The ends of edges without a port. No one draws an edge from a stack, so they do not show. */}
+      <Handle className="port" type="source" position={Position.Left} isConnectable={false} />
+      <Handle className="port" type="target" position={Position.Right} isConnectable={false} />
       <PortHandles ports={ports} />
     </div>
   );
