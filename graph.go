@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -264,6 +265,12 @@ type EdgeEdits struct {
 	Manual []ManualEdge     `json:"manual"`
 	Hidden []HiddenEdge     `json:"hidden"`
 	Places map[string]Place `json:"places"` // node ID → place
+	// Seen holds when honk last saw each PR or stack that an edit names.
+	// Prune drops the edits of a node that honk did not see for editTTL.
+	Seen map[string]time.Time `json:"seen,omitempty"`
+	// Pruned is when a prune last ran, to within seenStep. A larger gap
+	// means that honk was not running, and that time does not count.
+	Pruned time.Time `json:"pruned,omitzero"`
 }
 
 // ManualEdge points from repo to repo, or from PR to PR.
@@ -489,4 +496,140 @@ func (s *edgeStore) save(ed EdgeEdits) error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+// editTTL is how long the edits of a PR or a stack outlive the node.
+const editTTL = 30 * 24 * time.Hour
+
+// seenStep is how old a seen time gets before honk moves it to now. It
+// stops a write of edges.json on each poll.
+const seenStep = 24 * time.Hour
+
+// gone says if an ID names a PR or a stack, which closes. A repo stays.
+func gone(id string) bool {
+	k := kindOf(id)
+	return k == prIDKind || k == stackIDKind
+}
+
+// awayGap is the gap since the last prune that means honk was not running.
+// A running honk moves Pruned at least each seenStep.
+const awayGap = 2 * seenStep
+
+// pruneEdits drops the edits of the PRs and stacks that are not in present
+// and that honk did not see for editTTL. The clock of a node starts when
+// honk first sees an edit name it, so an old file does not lose its edits at
+// once. The clock stops while honk does not run: after a gap, the seen times
+// move forward by the gap, and that run drops nothing. Changed is false when
+// ed did not change.
+func pruneEdits(ed EdgeEdits, present map[string]bool, now time.Time) (out EdgeEdits, changed bool) {
+	pruned, gap := ed.Pruned, time.Duration(0)
+	if !pruned.IsZero() {
+		gap = now.Sub(pruned)
+	}
+	away := gap > awayGap
+	if pruned.IsZero() || gap >= seenStep {
+		pruned, changed = now, true
+	}
+
+	refs := editRefs(ed)
+	seen := map[string]time.Time{}
+	dead := map[string]bool{}
+	for id := range refs {
+		t, ok := ed.Seen[id]
+		switch {
+		case present[id]:
+			if !ok || now.Sub(t) >= seenStep {
+				t, changed = now, true
+			}
+		case !ok:
+			t, changed = now, true
+		case away:
+			t = t.Add(gap)
+		case now.Sub(t) > editTTL:
+			dead[id], changed = true, true
+			continue
+		}
+		seen[id] = t
+	}
+	if len(seen) != len(ed.Seen) {
+		changed = true
+	}
+	if !changed {
+		return ed, false
+	}
+
+	out = EdgeEdits{Manual: []ManualEdge{}, Hidden: []HiddenEdge{}, Places: map[string]Place{}, Seen: seen, Pruned: pruned}
+	for _, m := range ed.Manual {
+		if !dead[m.From] && !dead[m.To] {
+			out.Manual = append(out.Manual, m)
+		}
+	}
+	for _, h := range ed.Hidden {
+		if !dead[h.From] && !dead[h.To] {
+			out.Hidden = append(out.Hidden, h)
+		}
+	}
+	for id, p := range ed.Places {
+		if !dead[id] && !dead[p.Parent] {
+			out.Places[id] = p
+		}
+	}
+	// An edit that named a dropped node can name a live one too.
+	live := editRefs(out)
+	maps.DeleteFunc(out.Seen, func(id string, _ time.Time) bool { return !live[id] })
+	if len(out.Seen) == 0 {
+		out.Seen = nil
+	}
+	return out, true
+}
+
+// editRefs gives the IDs of the PRs and stacks that the edits name.
+func editRefs(ed EdgeEdits) map[string]bool {
+	refs := map[string]bool{}
+	ref := func(ids ...string) {
+		for _, id := range ids {
+			if gone(id) {
+				refs[id] = true
+			}
+		}
+	}
+	for _, m := range ed.Manual {
+		ref(m.From, m.To)
+	}
+	for _, h := range ed.Hidden {
+		ref(h.From, h.To)
+	}
+	for id, p := range ed.Places {
+		ref(id, p.Parent)
+	}
+	return refs
+}
+
+// Prune runs pruneEdits on the file under the lock of Apply, and writes
+// the file only when the edits change.
+func (s *edgeStore) Prune(present map[string]bool, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ed, err := s.load()
+	if err != nil {
+		return err
+	}
+	if out, changed := pruneEdits(ed, present, now); changed {
+		return s.save(out)
+	}
+	return nil
+}
+
+// presentIDs gives the IDs of the PRs and stacks in the graph of in, in all
+// scopes.
+func presentIDs(in graphInput) map[string]bool {
+	g := buildGraph(in)
+	ids := map[string]bool{}
+	for _, p := range g.PRs {
+		ids[p.ID] = true
+	}
+	for _, s := range g.Stacks {
+		ids[s.ID] = true
+	}
+	return ids
 }

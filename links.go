@@ -362,6 +362,7 @@ type refEntry struct {
 type LinkReader struct {
 	now     func() time.Time
 	running atomic.Bool
+	ran     atomic.Bool // a run since start ended with its context alive
 
 	mu      sync.Mutex
 	bodies  map[string]linksEntry // PR URL
@@ -370,6 +371,9 @@ type LinkReader struct {
 	reached map[string]PR
 	warned  map[string]bool // prID of a failed ref that logged; a success clears it
 }
+
+// Ran says if a run since start ended before its context did.
+func (r *LinkReader) Ran() bool { return r.ran.Load() }
 
 func NewLinkReader() *LinkReader {
 	return &LinkReader{now: time.Now, bodies: map[string]linksEntry{}, refs: map[string]refEntry{}, reached: map[string]PR{}, warned: map[string]bool{}}
@@ -385,6 +389,11 @@ func (r *LinkReader) Run(ctx context.Context, f linkFetcher, snap *Snapshot, org
 		return
 	}
 	defer r.running.Store(false)
+	defer func() {
+		if ctx.Err() == nil {
+			r.ran.Store(true)
+		}
+	}()
 
 	now := r.now()
 	prs := snapshotPRs(snap)

@@ -43,10 +43,11 @@ type tray struct {
 
 	deps  *DepReader
 	links *LinkReader
+	edits *edgeStore
 }
 
 func runTray(s Settings) {
-	t := &tray{settings: s, seenOrgs: map[string]bool{}, refresh: make(chan struct{}, 1), polled: make(chan struct{}), deps: NewDepReader(), links: NewLinkReader()}
+	t := &tray{settings: s, seenOrgs: map[string]bool{}, refresh: make(chan struct{}, 1), polled: make(chan struct{}), deps: NewDepReader(), links: NewLinkReader(), edits: newEdgeStore(edgesPath())}
 	systray.Run(t.onReady, func() { slog.Info("quit") })
 }
 
@@ -122,7 +123,7 @@ func (t *tray) onReady() {
 // at path. Both pages share the server, so they share one origin.
 func (t *tray) openUI(path string) {
 	if t.uiURL == "" {
-		u, err := startUI(t.prList, t.graphInput, newEdgeStore(edgesPath()))
+		u, err := startUI(t.prList, t.graphInput, t.edits)
 		if err != nil {
 			slog.Warn("start ui", "err", err)
 			return
@@ -245,6 +246,7 @@ func (t *tray) poll(ctx context.Context, c *Client) error {
 	t.status.SetTitle(fmt.Sprintf("@%s · checked %s", snap.Me, now.Format("15:04")))
 	go t.readDeps(githubDeps{c}, snap)
 	go t.readLinks(githubDeps{c}, snap)
+	t.pruneEdits(snap, now)
 
 	switch {
 	case muted:
@@ -254,6 +256,18 @@ func (t *tray) poll(ctx context.Context, c *Client) error {
 		t.alert(actions, true, s.Options())
 	}
 	return nil
+}
+
+// pruneEdits drops the edits of PRs that are gone. A snapshot with no PRs
+// can come from a fault, so it does not count. Before both readers end a
+// run, the graph lacks the PRs that only an edge reaches, so it waits.
+func (t *tray) pruneEdits(snap *Snapshot, now time.Time) {
+	if len(snapshotPRs(snap)) == 0 || !t.deps.Ran() || !t.links.Ran() {
+		return
+	}
+	if err := t.edits.Prune(presentIDs(t.graphInput()), now); err != nil {
+		slog.Warn("prune edges", "err", err)
+	}
 }
 
 // readDeps reads the dependencies of the PRs in snap. It has its own context

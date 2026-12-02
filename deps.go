@@ -287,6 +287,7 @@ type DepReader struct {
 	parsers []manifestParser
 	now     func() time.Time
 	running atomic.Bool
+	ran     atomic.Bool // a run since start ended with its context alive
 
 	mu        sync.Mutex
 	listings  map[string]listing       // commit OID, for the head and the base of each PR
@@ -300,6 +301,9 @@ type DepReader struct {
 	edges     []DepEdge
 	warned    map[string]bool // keys of failed calls that logged; a success clears the key
 }
+
+// Ran says if a run since start ended before its context did.
+func (r *DepReader) Ran() bool { return r.ran.Load() }
 
 func NewDepReader() *DepReader {
 	return &DepReader{
@@ -328,6 +332,11 @@ func (r *DepReader) Run(ctx context.Context, f depFetcher, snap *Snapshot, orgs 
 		return
 	}
 	defer r.running.Store(false)
+	defer func() {
+		if ctx.Err() == nil {
+			r.ran.Store(true)
+		}
+	}()
 
 	prs := snapshotPRs(snap)
 	r.readListings(ctx, f, prs)
