@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout } from "./layout.ts";
-import { applyEdit, autoEdges, cycleEdges, parseToggles, undoEdits, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pinsOf, repoDepsApplies, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles, type View, type ViewEdge } from "./model.ts";
+import { applyEdit, autoEdges, connectTargets, hasManual, cycleEdges, edgeOf, matchTargets, nodeKind, tabOrder, parseToggles, undoEdits, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pinsOf, repoDepsApplies, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles, type View, type ViewEdge } from "./model.ts";
 import type { Graph, PRNode } from "./types.ts";
 
 const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
@@ -1120,4 +1120,69 @@ test("parseToggles keeps good fields and drops bad ones", () => {
     mapping: "repo",
     mentions: true,
   });
+});
+
+test("connectTargets offers the same kind, not the node itself or an edge that is there", () => {
+  const g = fixture();
+  g.edits.manual = [{ from: "nex/lib#3", to: "nex/app#8" }];
+  const v = filterGraph(g, { ...defaultToggles, scope: "all" });
+  const ids = [...v.repos.map((r) => r.id), ...v.prs.map((p) => p.id), "nex/app#stack-1"];
+  const on = connectTargets(v, ids, "nex/app#8", "on", g.edits.manual);
+  assert.deepEqual(on.map((t) => t.id), ["nex/app#7", "nex/lib#4", "nex/svc#9"]);
+  assert.deepEqual(on[0], { id: "nex/app#7", kind: "pr", label: "nex/app#7", title: "PR 7", text: "nex/app#7 pr 7" });
+  // The edge nex/lib#3 → nex/app#8 is there only in the "on" direction.
+  assert.ok(connectTargets(v, ids, "nex/app#8", "for", g.edits.manual).some((t) => t.id === "nex/lib#3"));
+  assert.ok(connectTargets(v, ids, "nex/lib#3", "on", g.edits.manual).some((t) => t.id === "nex/app#8"));
+  assert.ok(!connectTargets(v, ids, "nex/lib#3", "for", g.edits.manual).some((t) => t.id === "nex/app#8"));
+
+  const repos = connectTargets(v, ids, "nex/app", "for", []);
+  assert.deepEqual(repos.map((t) => [t.id, t.text]), [["nex/lib", "nex/lib"], ["nex/svc", "nex/svc"]]);
+  assert.deepEqual(connectTargets(v, ["nex/lib", "nex/app"], "nex/lib", "on", []).map((t) => t.text), ["nex/app nex/app"]);
+  assert.deepEqual(connectTargets(v, ids, "nex/app#stack-1", "on", []), []);
+  // A node that the canvas does not show is not a target.
+  assert.deepEqual(connectTargets(v, ["nex/app#7"], "nex/app#8", "on", []).map((t) => t.id), ["nex/app#7"]);
+});
+
+test("edgeOf points from the dependency to the dependent", () => {
+  assert.deepEqual(edgeOf("a#1", "b#2", "on"), { from: "b#2", to: "a#1" });
+  assert.deepEqual(edgeOf("a#1", "b#2", "for"), { from: "a#1", to: "b#2" });
+  assert.equal(nodeKind("o/r"), "repo");
+  assert.equal(nodeKind("o/r#3"), "pr");
+  assert.equal(nodeKind("o/r#stack-3"), "stack");
+});
+
+test("matchTargets matches each word and puts an exact number first", () => {
+  const t = (repo: string, n: number, title: string) => {
+    const label = `${repo}#${n}`;
+    return { id: label, kind: "pr" as const, label, title, text: `${label} ${title}`.toLowerCase() };
+  };
+  const ts = [t("o/a", 112, "Fix the cache"), t("o/a", 12, "Add a flag"), t("o/b", 12, "Cache flag"), t("o/b", 3, "Docs")];
+  assert.deepEqual(matchTargets(ts, ""), ts);
+  assert.deepEqual(matchTargets(ts, "  CACHE ").map((x) => x.id), ["o/a#112", "o/b#12"]);
+  assert.deepEqual(matchTargets(ts, "12").map((x) => x.id), ["o/a#12", "o/b#12", "o/a#112"]);
+  assert.deepEqual(matchTargets(ts, "o/b #12").map((x) => x.id), ["o/b#12"]);
+  assert.deepEqual(matchTargets(ts, "nothing"), []);
+});
+
+test("tabOrder visits each node before its children, top to bottom, then left to right", () => {
+  const order = tabOrder([
+    { id: "b", x: 400, y: 0 },
+    { id: "b#2", parent: "b", x: 10, y: 120 },
+    { id: "b#1", parent: "b", x: 10, y: 40 },
+    { id: "a", x: 0, y: 0 },
+    { id: "c", x: 0, y: 300 },
+    { id: "a#stack-1", parent: "a", x: 10, y: 40 },
+    { id: "a#5", parent: "a#stack-1", x: 8, y: 26 },
+    { id: "a#9", parent: "a", x: 300, y: 40 },
+    { id: "lost", parent: "gone", x: 0, y: 100 },
+  ]);
+  assert.deepEqual(order, ["a", "a#stack-1", "a#5", "a#9", "b", "b#1", "b#2", "lost", "c"]);
+});
+
+test("hasManual finds a manual edge in either case, in its own direction only", () => {
+  const manual = [{ from: "o/a#1", to: "o/b#2" }];
+  assert.ok(hasManual(manual, "o/a#1", "o/b#2"));
+  assert.ok(hasManual(manual, "O/A#1", "o/B#2"));
+  assert.ok(!hasManual(manual, "o/b#2", "o/a#1"));
+  assert.ok(!hasManual([], "o/a#1", "o/b#2"));
 });

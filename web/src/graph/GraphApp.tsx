@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   Controls,
   MarkerType,
@@ -19,10 +28,14 @@ import {
 import { layout, type Layout } from "./layout.ts";
 import {
   applyEdit,
+  connectTargets,
   cycleEdges,
+  edgeOf,
+  hasManual,
   filterGraph,
   inPort,
   layoutKey,
+  nodeKind,
   outPort,
   parseToggles,
   pileMoves,
@@ -30,16 +43,19 @@ import {
   refit,
   removeEdits,
   repoDepsApplies,
+  tabOrder,
   undoEdits,
   unhideEdits,
   type PileStart,
   type Mapping,
   type Scope,
   type Toggles,
+  type Toward,
   type View,
   type ViewEdge,
 } from "./model.ts";
 import {
+  ConnectPicker,
   DepEdgeView,
   FanContext,
   PRCard,
@@ -194,6 +210,11 @@ function GraphPage() {
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<DepEdge>([]);
   const [connecting, setConnecting] = useState(false);
+  // picking is the node that the Connect picker draws an edge from.
+  const [picking, setPicking] = useState<string>();
+  // refocus is the node that gets the focus back when the edge of a pick
+  // lays out the page again. The next layout uses it once.
+  const refocus = useRef<{ id: string; until: number }>(undefined);
   const { fitView, getNode } = useReactFlow<GraphNode, DepEdge>();
   const fitted = useRef(false);
   // An edit answers with the edits after it. A poll that was under way when
@@ -379,29 +400,90 @@ function GraphPage() {
     };
   }, [view, graph, key]);
 
+  const focusNode = useCallback((id: string) => {
+    document.querySelector<HTMLElement>(`.react-flow__node[data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+  }, []);
+
+  // A new layout moves nodes in the DOM, and a move takes the focus from a
+  // node. React Flow also hides a node until it measures it again. So for a
+  // short time each frame gives the focus back to the node that had it. A
+  // layout that comes in that time takes over the watch. A click, a key, or
+  // a focus on another element ends it.
+  useEffect(() => {
+    if (!laid) return;
+    const had = document.activeElement as HTMLElement | null;
+    const live = refocus.current && Date.now() < refocus.current.until ? refocus.current : undefined;
+    const keep = had?.classList.contains("react-flow__node") ? had.dataset.id : live?.id;
+    if (keep === undefined) {
+      refocus.current = undefined;
+      return;
+    }
+    const until = live?.until ?? Date.now() + 1000;
+    refocus.current = { id: keep, until };
+    let frame = 0;
+    const onFocus = (ev: FocusEvent) => {
+      if ((ev.target as HTMLElement).dataset?.id !== keep) end();
+    };
+    const stop = () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      document.removeEventListener("pointerdown", end, true);
+      document.removeEventListener("keydown", end, true);
+      document.removeEventListener("focusin", onFocus, true);
+    };
+    const end = () => {
+      refocus.current = undefined;
+      stop();
+    };
+    const retry = () => {
+      if (document.activeElement === document.body) focusNode(keep);
+      frame = requestAnimationFrame(retry);
+    };
+    const timer = setTimeout(end, until - Date.now());
+    document.addEventListener("pointerdown", end, true);
+    document.addEventListener("keydown", end, true);
+    document.addEventListener("focusin", onFocus, true);
+    frame = requestAnimationFrame(retry);
+    return stop;
+  }, [laid, focusNode]);
+
   useEffect(() => {
     if (!laid) return;
     const prs = new Map(laid.view.prs.map((p) => [p.id, p]));
     const repos = new Map(laid.view.repos.map((r) => [r.id, r]));
     const stacks = new Map(laid.view.stacks.map((s) => [s.id, s]));
+    // Tab visits the nodes in the order of the DOM, which follows this list.
+    const rank = new Map(tabOrder(laid.nodes).map((id, i) => [id, i]));
+    const ordered = [...laid.nodes].sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
     setNodes((prev) => {
       const selected = new Set(prev.filter((n) => n.selected).map((n) => n.id));
-      return laid.nodes.map((l): GraphNode => {
+      return ordered.map((l): GraphNode => {
         const base = { id: l.id, position: { x: l.x, y: l.y }, deletable: false, selected: selected.has(l.id) };
         if (l.parent === undefined) {
-          return { ...base, type: "repo", data: { name: repos.get(l.id)?.name ?? l.id, ports: l.ports }, style: { width: l.w, height: l.h } };
+          const name = repos.get(l.id)?.name ?? l.id;
+          return { ...base, type: "repo", ariaLabel: `Repo ${name}`, data: { name, ports: l.ports }, style: { width: l.w, height: l.h } };
         }
         const stack = stacks.get(l.id);
         if (stack) {
-          return { ...base, type: "stack", parentId: l.parent, extent: "parent", data: { stack, ports: l.ports }, style: { width: l.w, height: l.h } };
+          return {
+            ...base,
+            type: "stack",
+            ariaLabel: `Stack in ${stack.repo}, ${stack.folded ? "folded" : "fanned"}, ${stack.head}`,
+            parentId: l.parent,
+            extent: "parent",
+            data: { stack, ports: l.ports },
+            style: { width: l.w, height: l.h },
+          };
         }
+        const pr = prs.get(l.id)!;
         return {
           ...base,
           type: "pr",
+          ariaLabel: `PR ${pr.repo}#${pr.number} ${pr.title}`,
           parentId: l.parent,
           // A drag of a card in a stack moves the stack, so the card has no extent.
           ...(stacks.has(l.parent) ? {} : { extent: "parent" as const }),
-          data: { pr: prs.get(l.id)!, ports: l.ports },
+          data: { pr, ports: l.ports },
           style: { width: l.w, height: l.h },
         };
       });
@@ -413,6 +495,30 @@ function GraphPage() {
   }, [laid, setNodes, fitView]);
 
   const focus = nodes.find((n) => n.selected)?.id;
+  const selectedEdge = edges.find((e) => e.selected)?.data?.edge;
+  // The Connect panel and its C key are for a selected card or box, while no edge is selected.
+  const connectFrom = focus !== undefined && nodeKind(focus) !== "stack" && !selectedEdge ? focus : undefined;
+  const connectRef = useRef(connectFrom);
+  connectRef.current = connectFrom;
+
+  // The picker closes for good when its node leaves the canvas.
+  useEffect(() => {
+    if (picking !== undefined && laid && !laid.nodes.some((n) => n.id === picking)) setPicking(undefined);
+  }, [picking, laid]);
+
+  // C opens the Connect picker for the selected card or box, unless the
+  // focus is in a text field.
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key.toLowerCase() !== "c" || ev.metaKey || ev.ctrlKey || ev.altKey || ev.repeat) return;
+      if ((ev.target as HTMLElement).closest?.("input, textarea, select, [contenteditable]")) return;
+      if (connectRef.current === undefined) return;
+      ev.preventDefault();
+      setPicking(connectRef.current);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const cycles = useMemo(() => (laid ? cycleEdges(laid.view) : new Set<string>()), [laid]);
 
@@ -535,15 +641,82 @@ function GraphPage() {
     [removeEdges],
   );
 
+  // A drop that would make a manual edge again is not valid, so it changes nothing.
   const isValidConnection = useCallback(
     (c: Connection | Edge) =>
-      c.source !== c.target && !isStack(c.source) && !isStack(c.target) && isPR(c.source) === isPR(c.target),
+      c.source !== c.target &&
+      !isStack(c.source) &&
+      !isStack(c.target) &&
+      isPR(c.source) === isPR(c.target) &&
+      !hasManual(graphRef.current?.edits.manual ?? [], c.source, c.target),
     [],
   );
 
-  const onConnect = useCallback(
-    (c: Connection) => edit({ op: "add_edge", from: c.source, to: c.target }),
+  // addEdge draws a manual edge, from a drop or from the Connect picker. A
+  // toast tells of the edge and can undo it. An edge that is there already
+  // stays as it is, with no toast, so an undo cannot delete it.
+  const addEdge = useCallback(
+    async (from: string, to: string) => {
+      if (hasManual(graphRef.current?.edits.manual ?? [], from, to)) return;
+      const { ok, done } = await edit({ op: "add_edge", from, to });
+      if (ok) setToast({ text: `Edge added: ${from} → ${to}`, undo: undoEdits(done) });
+    },
     [edit],
+  );
+
+  const onConnect = useCallback((c: Connection) => addEdge(c.source, c.target), [addEdge]);
+
+  // closePicker gives the focus back to the picker's node, unless the
+  // focus went to another element, as after a click on another card.
+  const closePicker = useCallback(
+    (restore: boolean) => {
+      if (picking === undefined) return;
+      if (restore) requestAnimationFrame(() => focusNode(picking));
+      setPicking(undefined);
+    },
+    [picking, focusNode],
+  );
+
+  const pick = useCallback(
+    (target: string, toward: Toward) => {
+      if (picking === undefined) return;
+      const { from, to } = edgeOf(picking, target, toward);
+      closePicker(true);
+      refocus.current = { id: picking, until: Date.now() + 3000 };
+      addEdge(from, to);
+    },
+    [picking, closePicker, addEdge],
+  );
+
+  // A node that takes keyboard focus becomes the selection, so the dimming
+  // shows what it reaches. A click selects through React Flow.
+  const onCanvasFocus = useCallback(
+    (ev: ReactFocusEvent) => {
+      const el = ev.target as HTMLElement;
+      const id = el.classList.contains("react-flow__node") ? el.dataset.id : undefined;
+      if (id === undefined || !el.matches(":focus-visible")) return;
+      setNodes((ns) => ns.map((n) => (n.selected === (n.id === id) ? n : { ...n, selected: n.id === id })));
+      setEdges((es) => (es.some((e) => e.selected) ? es.map((e) => (e.selected ? { ...e, selected: false } : e)) : es));
+    },
+    [setNodes, setEdges],
+  );
+
+  // React Flow moves a selected node with the arrow keys, but such a move is
+  // not saved, and a card in a stack moves alone. So the page stops them.
+  const onCanvasKeyCapture = useCallback((ev: ReactKeyboardEvent) => {
+    const el = ev.target as HTMLElement;
+    if (ev.key.startsWith("Arrow") && el.classList.contains("react-flow__node")) ev.stopPropagation();
+  }, []);
+
+  // Enter on a focused card opens the PR, as a double-click does.
+  const onCanvasKey = useCallback(
+    (ev: ReactKeyboardEvent) => {
+      const el = ev.target as HTMLElement;
+      if (ev.key !== "Enter" || ev.repeat || !el.classList.contains("react-flow__node-pr")) return;
+      const n = getNode(el.dataset.id ?? "");
+      if (n?.type === "pr") window.open(n.data.pr.url, "_blank", "noreferrer");
+    },
+    [getNode],
   );
 
   // A drag of a card in a stack moves the stack. React Flow moves the card
@@ -597,7 +770,11 @@ function GraphPage() {
     setEpoch((n) => n + 1);
   }, [edit]);
 
-  const selectedEdge = edges.find((e) => e.selected)?.data?.edge;
+  const nameOf = (id: string) => {
+    const p = laid?.view.prs.find((p) => p.id === id);
+    return p ? `${p.repo}#${p.number}` : (laid?.view.repos.find((r) => r.id === id)?.name ?? id);
+  };
+  const pickFrom = picking !== undefined && laid?.nodes.some((n) => n.id === picking) ? picking : undefined;
   const noEdges = laid !== undefined && laid.view.edges.every((e) => e.hidden);
   const noDeps = graph !== undefined && graph.edges.length === 0 && graph.edits.manual.length === 0;
   const setToggle = <K extends keyof Toggles>(k: K, v: Toggles[K]) => setToggles((t) => ({ ...t, [k]: v }));
@@ -686,7 +863,7 @@ function GraphPage() {
       {graph && (
         <FanContext.Provider value={fan}>
         <UnhideContext.Provider value={unhide}>
-          <div className={`canvas${connecting ? " connecting" : ""}`}>
+          <div className={`canvas${connecting ? " connecting" : ""}`} onFocus={onCanvasFocus} onKeyDownCapture={onCanvasKeyCapture} onKeyDown={onCanvasKey}>
             {/* React Flow 13 follows the system color scheme by itself: it has no colorMode="system". */}
             <ReactFlow
               nodes={nodes}
@@ -700,6 +877,7 @@ function GraphPage() {
               onConnectStart={() => setConnecting(true)}
               onConnectEnd={() => setConnecting(false)}
               isValidConnection={isValidConnection}
+              edgesFocusable={false}
               onNodeDragStart={onNodeDragStart}
               onNodeDragStop={onNodeDragStop}
               onNodeDoubleClick={(_, n) => n.type === "pr" && window.open(n.data.pr.url, "_blank", "noreferrer")}
@@ -777,6 +955,17 @@ function GraphPage() {
                   )}
                 </Panel>
               )}
+              {connectFrom && (
+                <Panel position="top-right" className="edge-info node-info">
+                  <div>
+                    <b>{nameOf(connectFrom)}</b>
+                    {nodeKind(connectFrom) === "pr" && <span className="muted"> {laid?.view.prs.find((p) => p.id === connectFrom)?.title}</span>}
+                  </div>
+                  <button aria-keyshortcuts="c" title="Draw an edge from the keyboard (C)" onClick={() => setPicking(connectFrom)}>
+                    Connect to…
+                  </button>
+                </Panel>
+              )}
               {graph.reading && (
                 <Panel position="top-center" className="none reading">
                   Reading dependencies…
@@ -800,11 +989,21 @@ function GraphPage() {
               {noEdges && !graph.reading && (
                 <Panel position="top-center" className="none">
                   {noDeps
-                    ? "No dependencies found in go.mod or PR bodies. Drag from a handle to draw one."
+                    ? "No dependencies found in go.mod or PR bodies. Drag from a handle, or select a node and press C, to draw one."
                     : "The toggles or hidden edges hide every edge. Change them to see more."}
                 </Panel>
               )}
             </ReactFlow>
+            {pickFrom && laid && (
+              <ConnectPicker
+                key={pickFrom}
+                name={nameOf(pickFrom)}
+                kind={nodeKind(pickFrom) === "pr" ? "pr" : "repo"}
+                targets={(toward) => connectTargets(laid.view, laid.nodes.map((n) => n.id), pickFrom, toward, graph.edits.manual)}
+                onPick={pick}
+                onClose={closePicker}
+              />
+            )}
           </div>
         </UnhideContext.Provider>
         </FanContext.Provider>

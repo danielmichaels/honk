@@ -106,6 +106,7 @@ button.link {
 }
 
 .canvas {
+  position: relative;
   flex: 1;
   min-height: 0;
 }
@@ -225,6 +226,13 @@ button.link {
 /* A node that the selection does not reach. */
 .react-flow__node.dim {
   opacity: 0.45;
+}
+
+/* The ring of the node that has keyboard focus. It outranks React Flow's "outline: none". */
+.react-flow .react-flow__node.selectable:focus-visible {
+  outline: 2px solid var(--exact);
+  outline-offset: 3px;
+  border-radius: 8px;
 }
 
 .react-flow__node.selected .repo-box,
@@ -601,4 +609,107 @@ button.link {
   padding: 4px 10px;
   border-radius: 6px;
   background: Canvas;
+}
+
+.node-info {
+  max-width: 320px;
+}
+
+.node-info b {
+  font-weight: 600;
+}
+
+/* The Connect picker. */
+.picker {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 420px;
+  max-width: calc(100% - 32px);
+  padding: 12px;
+  transform: translateX(-50%);
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  background: var(--card);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.25);
+  font-size: 13px;
+}
+
+.picker-title b {
+  font-weight: 600;
+}
+
+.picker .toward {
+  display: flex;
+  gap: 4px;
+}
+
+.picker .toward button {
+  flex: 1;
+  padding: 4px 8px;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.picker .toward button[aria-pressed="true"] {
+  border-color: var(--manual);
+  background: color-mix(in srgb, var(--manual) 14%, transparent);
+  font-weight: 600;
+}
+
+.picker input {
+  padding: 6px 8px;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: Canvas;
+  color: inherit;
+  font: inherit;
+}
+
+.picker :focus-visible {
+  outline: 2px solid var(--exact);
+  outline-offset: 1px;
+}
+
+.picker ul {
+  max-height: 280px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.picker li {
+  display: flex;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.picker li[aria-selected="true"] {
+  background: color-mix(in srgb, var(--exact) 18%, transparent);
+}
+
+.picker li .title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+}
+
+.picker .hint {
+  font-size: 11px;
+}
+
+.picker:focus {
+  outline: none;
 }

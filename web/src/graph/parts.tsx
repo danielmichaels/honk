@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import {
   BaseEdge,
   EdgeLabelRenderer,
@@ -10,7 +10,7 @@ import {
   type Node,
   type NodeProps,
 } from "@xyflow/react";
-import { fitRoute, noteOf, pinsOf, roundPath, STACK, type Route, type StackView, type ViewEdge } from "./model.ts";
+import { fitRoute, matchTargets, noteOf, pinsOf, roundPath, STACK, type Route, type StackView, type Target, type Toward, type ViewEdge } from "./model.ts";
 import type { PRNode } from "./types.ts";
 
 // ports holds the y of each port handle, by handle ID.
@@ -75,7 +75,7 @@ export function StackBox({ data: { stack, ports } }: NodeProps<StackBoxNode>) {
     <div className={`stack-box${stack.folded ? " folded" : ""}`}>
       <div className="stack-head" style={{ height: STACK.head }}>
         <button
-          className="fan nodrag"
+          className="fan nodrag nokey"
           title={stack.folded ? "Fan out the stack" : "Fold the stack"}
           aria-expanded={!stack.folded}
           onClick={(e) => {
@@ -87,7 +87,7 @@ export function StackBox({ data: { stack, ports } }: NodeProps<StackBoxNode>) {
         </button>
         <span title="The bottom PR merges first">stack</span>
         {stack.inner && (
-          <button className="unhide-inner nodrag" title={`Hidden in the stack: ${stack.inner.note}`} onClick={() => unhide(stack.inner!)}>
+          <button className="unhide-inner nodrag nokey" title={`Hidden in the stack: ${stack.inner.note}`} onClick={() => unhide(stack.inner!)}>
             Unhide {stack.inner.note}
           </button>
         )}
@@ -114,7 +114,7 @@ export function PRCard({ data: { pr, ports } }: NodeProps<CardNode>) {
         <span className="title" title={pr.title}>
           {pr.title}
         </span>
-        <a className="open nodrag" href={pr.url} target="_blank" rel="noreferrer" title="Open on GitHub">
+        <a className="open nodrag nokey" href={pr.url} target="_blank" rel="noreferrer" title="Open on GitHub" tabIndex={-1}>
           ↗
         </a>
       </div>
@@ -204,5 +204,142 @@ export function DepEdgeView(p: EdgeProps<DepEdge>) {
         </EdgeLabelRenderer>
       )}
     </>
+  );
+}
+
+// ConnectPicker draws a manual edge from the keyboard. It lists the nodes
+// that the selected node can join, and a pick makes the edge as a drop does.
+// Focus stays in the dialog until a pick, Esc, or a click outside it.
+export function ConnectPicker({
+  name,
+  kind,
+  targets,
+  onPick,
+  onClose,
+}: {
+  name: string;
+  kind: "pr" | "repo";
+  targets: (toward: Toward) => Target[];
+  onPick: (target: string, toward: Toward) => void;
+  onClose: (restore: boolean) => void;
+}) {
+  const id = useId();
+  const box = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const [toward, setToward] = useState<Toward>("on");
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState(0);
+  const all = targets(toward);
+  const shown = matchTargets(all, query);
+  const at = Math.min(active, shown.length - 1);
+  const noun = kind === "pr" ? "PR" : "repo";
+
+  useEffect(() => input.current?.focus(), []);
+  useEffect(() => setActive(0), [query, toward]);
+  useEffect(() => {
+    list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [at, shown.length]);
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose(true);
+    } else if (e.key === "Tab") {
+      // Tab and Shift+Tab go round the dialog's controls.
+      const stops = [...(box.current?.querySelectorAll<HTMLElement>("input, button") ?? [])];
+      const i = stops.indexOf(document.activeElement as HTMLElement);
+      const next = stops[(i + (e.shiftKey ? -1 : 1) + stops.length) % stops.length];
+      if (next) {
+        e.preventDefault();
+        next.focus();
+      }
+    }
+  };
+
+  const onInputKey = (e: KeyboardEvent) => {
+    const step = { ArrowDown: 1, ArrowUp: -1, PageDown: 8, PageUp: -8 }[e.key];
+    if (step !== undefined && shown.length > 0) {
+      e.preventDefault();
+      setActive(Math.max(0, Math.min(shown.length - 1, at + step)));
+    } else if (e.key === "Enter" && !e.nativeEvent.isComposing && shown[at]) {
+      e.preventDefault();
+      onPick(shown[at].id, toward);
+    }
+  };
+
+  const option = (t: Target) => `${id}-opt-${shown.indexOf(t)}`;
+  const them = `the ${noun} you pick`;
+  return (
+    <div
+      ref={box}
+      // The dialog takes the focus on a click on its text, so the click does not close it.
+      tabIndex={-1}
+      className="picker"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={`${id}-title`}
+      onKeyDown={onKeyDown}
+      onBlur={(e) => {
+        const to = e.relatedTarget as HTMLElement | null;
+        if (!box.current?.contains(to)) onClose(to === null);
+      }}
+    >
+      <div id={`${id}-title`} className="picker-title">
+        Connect <b>{name}</b>
+      </div>
+      <div className="toward" role="group" aria-label="Direction">
+        <button type="button" aria-pressed={toward === "on"} onClick={() => setToward("on")}>
+          This {noun} waits on…
+        </button>
+        <button type="button" aria-pressed={toward === "for"} onClick={() => setToward("for")}>
+          …waits on this {noun}
+        </button>
+      </div>
+      <div className="muted">
+        {toward === "on" ? `${name} waits on ${them}. The edge goes from ${them} to ${name}.` : `The ${noun} you pick waits on ${name}. The edge goes from ${name} to ${them}.`}
+      </div>
+      <label htmlFor={`${id}-input`} className="muted">
+        Find a {noun} by repo, number{kind === "pr" ? " or title" : ""}
+      </label>
+      <input
+        ref={input}
+        id={`${id}-input`}
+        type="text"
+        role="combobox"
+        aria-expanded="true"
+        aria-controls={`${id}-list`}
+        aria-autocomplete="list"
+        aria-activedescendant={shown[at] ? option(shown[at]) : undefined}
+        autoComplete="off"
+        spellCheck={false}
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        onKeyDown={onInputKey}
+      />
+      <ul ref={list} id={`${id}-list`} role="listbox" aria-label={`${noun}s`}>
+        {shown.map((t, i) => (
+          <li
+            key={t.id}
+            id={option(t)}
+            role="option"
+            aria-selected={i === at}
+            onMouseDown={(e) => e.preventDefault()}
+            onMouseEnter={() => setActive(i)}
+            onClick={() => onPick(t.id, toward)}
+          >
+            <span className="label">{t.label}</span>
+            {t.title && <span className="title">{t.title}</span>}
+          </li>
+        ))}
+      </ul>
+      {shown.length === 0 && (
+        <div className="muted" role="status">
+          {all.length === 0 ? `No other ${noun} on the canvas can take this edge.` : `No ${noun} matches.`}
+        </div>
+      )}
+      <div className="hint muted">↑ ↓ move · Enter connects · Tab goes to the direction buttons · Esc closes</div>
+    </div>
   );
 }

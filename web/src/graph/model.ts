@@ -2,7 +2,7 @@
 // It imports only types, so `node --test` runs it without a build.
 
 import type { ElkNode } from "elkjs/lib/elk-api";
-import type { AutoEdge, EdgeKind, Edits, Graph, GraphEdit, Place, PRNode, RepoNode } from "./types.ts";
+import type { AutoEdge, EdgeKind, Edits, Graph, GraphEdit, ManualEdge, Place, PRNode, RepoNode } from "./types.ts";
 
 // linked: the PRs at either end of a PR edge, and your PRs that bump a dependency.
 // mine: your PRs. reach: your PRs and the PRs that edges join to them. all: every PR honk lists.
@@ -1117,4 +1117,89 @@ export function layoutKey(g: Graph, t: Toggles): string {
     v.edges.map((e) => [e.id, e.hidden, noteOf(e, new Set(v.extra))]),
     v.extra,
   ]);
+}
+
+// Target is a node that the Connect picker offers. Text is what a search matches.
+export type Target = { id: string; kind: "pr" | "repo"; label: string; title?: string; text: string };
+
+// Toward gives the direction of a new edge from the selected node. An edge
+// points from the dependency to the dependent. "on": the selected node waits
+// on the target, so the edge goes from the target. "for": the target waits
+// on the selected node, so the edge goes from the selected node.
+export type Toward = "on" | "for";
+
+export function nodeKind(id: string): "repo" | "pr" | "stack" {
+  return !id.includes("#") ? "repo" : id.includes("#stack-") ? "stack" : "pr";
+}
+
+// edgeOf gives the ends of the edge between the selected node and a target.
+export function edgeOf(selected: string, target: string, toward: Toward): { from: string; to: string } {
+  return toward === "on" ? { from: target, to: selected } : { from: selected, to: target };
+}
+
+// hasManual tells if the manual edge from → to is there. The server keeps
+// IDs in lower case.
+export function hasManual(manual: ManualEdge[], from: string, to: string): boolean {
+  const [f, t] = [from.toLowerCase(), to.toLowerCase()];
+  return manual.some((m) => m.from.toLowerCase() === f && m.to.toLowerCase() === t);
+}
+
+// connectTargets gives the nodes on the canvas that a manual edge from or to
+// the selected node can join, as the server's check allows: a repo with a
+// repo, a PR with a PR, not the node itself, and not an edge that is there.
+export function connectTargets(v: View, ids: Iterable<string>, selected: string, toward: Toward, manual: ManualEdge[]): Target[] {
+  const kind = nodeKind(selected);
+  if (kind === "stack") return [];
+  const lower = (s: string) => s.toLowerCase();
+  const prs = new Map(v.prs.map((p) => [p.id, p]));
+  const repos = new Map(v.repos.map((r) => [r.id, r]));
+  const out: Target[] = [];
+  for (const id of new Set(ids)) {
+    if (id === selected || nodeKind(id) !== kind) continue;
+    const e = edgeOf(selected, id, toward);
+    if (hasManual(manual, e.from, e.to)) continue;
+    if (kind === "pr") {
+      const p = prs.get(id);
+      if (!p) continue;
+      const label = `${p.repo}#${p.number}`;
+      out.push({ id, kind, label, title: p.title, text: lower(`${label} ${p.title}`) });
+    } else {
+      const name = repos.get(id)?.name ?? id;
+      out.push({ id, kind, label: name, text: lower(name === id ? id : `${name} ${id}`) });
+    }
+  }
+  return out.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }));
+}
+
+// matchTargets keeps the targets whose text holds each word of the query.
+// A word that is a number, with or without "#", puts the PRs with that
+// number first.
+export function matchTargets(ts: Target[], query: string): Target[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const hits = ts.filter((t) => words.every((w) => t.text.includes(w)));
+  const nums = words.filter((w) => /^#?\d+$/.test(w)).map((w) => `#${w.replace("#", "")}`);
+  if (nums.length === 0) return hits;
+  const exact = (t: Target) => t.kind === "pr" && nums.some((n) => t.label.endsWith(n));
+  return [...hits.filter(exact), ...hits.filter((t) => !exact(t))];
+}
+
+// tabOrder gives the IDs of the nodes in the order that Tab visits them. Each
+// node comes before its children. Nodes with the same parent go from top to
+// bottom, then from left to right.
+export function tabOrder(nodes: { id: string; parent?: string; x: number; y: number }[]): string[] {
+  const kids = new Map<string | undefined, typeof nodes>();
+  const ids = new Set(nodes.map((n) => n.id));
+  for (const n of nodes) {
+    const p = n.parent !== undefined && ids.has(n.parent) ? n.parent : undefined;
+    kids.set(p, [...(kids.get(p) ?? []), n]);
+  }
+  const out: string[] = [];
+  const walk = (p: string | undefined) => {
+    for (const n of [...(kids.get(p) ?? [])].sort((a, b) => a.y - b.y || a.x - b.x)) {
+      out.push(n.id);
+      walk(n.id);
+    }
+  };
+  walk(undefined);
+  return out;
 }
