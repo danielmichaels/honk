@@ -40,10 +40,12 @@ type tray struct {
 	snap    *Snapshot
 	pollErr error
 	polled  chan struct{} // closed at the end of each poll
+
+	deps *DepReader
 }
 
 func runTray(s Settings) {
-	t := &tray{settings: s, seenOrgs: map[string]bool{}, refresh: make(chan struct{}, 1), polled: make(chan struct{})}
+	t := &tray{settings: s, seenOrgs: map[string]bool{}, refresh: make(chan struct{}, 1), polled: make(chan struct{}), deps: NewDepReader()}
 	systray.Run(t.onReady, func() { slog.Info("quit") })
 }
 
@@ -227,6 +229,7 @@ func (t *tray) poll(ctx context.Context, c *Client) error {
 	t.render(actions)
 	t.renderOrgs()
 	t.status.SetTitle(fmt.Sprintf("@%s · checked %s", snap.Me, now.Format("15:04")))
+	go t.readDeps(githubDeps{c}, snap)
 
 	switch {
 	case muted:
@@ -236,6 +239,33 @@ func (t *tray) poll(ctx context.Context, c *Client) error {
 		t.alert(actions, true, s.Options())
 	}
 	return nil
+}
+
+// readDeps reads the dependencies of the PRs in snap. It has its own context
+// and returns no error, so it never holds up the menu or fails the poll.
+func (t *tray) readDeps(f depFetcher, snap *Snapshot) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	t.deps.Run(ctx, f, snap, t.depOrgs())
+}
+
+// depOrgs are the orgs whose modules count as dependencies: the orgs seen
+// since start, less the orgs that you skip.
+func (t *tray) depOrgs() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []string
+	for o := range t.seenOrgs {
+		if !containsFold(t.settings.ExcludeOrgs, o) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// depGraph is the dependency graph for the orgs that count now.
+func (t *tray) depGraph() DepGraph {
+	return t.deps.Graph().ForOrgs(t.depOrgs())
 }
 
 // alert makes one sound and one notification for a batch of actions.

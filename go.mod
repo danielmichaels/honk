@@ -5,6 +5,7 @@ go 1.26.2
 require (
 	fyne.io/systray v1.12.2
 	github.com/modelcontextprotocol/go-sdk v1.8.0
+	golang.org/x/mod v0.43.0
 )
 
 require (
