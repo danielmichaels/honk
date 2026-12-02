@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -290,41 +291,54 @@ func (c *Client) Fetch(ctx context.Context, excludeOrgs []string) (*Snapshot, er
 	}
 	base := b.String()
 
+	// The searches and the mentions call do not depend on each other, so they run at the same time.
 	s := &Snapshot{}
-	for _, q := range []struct {
+	queries := []struct {
 		query string
 		out   *[]PR
 	}{
 		{base + " review-requested:@me", &s.ReviewRequests},
 		{base + " reviewed-by:@me -author:@me -review-requested:@me", &s.Reviewed},
 		{base + " author:@me sort:updated-desc", &s.Mine},
-	} {
-		var data struct {
-			Viewer struct {
-				Login string `json:"login"`
-			} `json:"viewer"`
-			Search struct{ Nodes []gqlPR } `json:"search"`
-			Rate   struct {
-				Remaining int `json:"remaining"`
-			} `json:"rateLimit"`
-		}
-		if err := c.graphql(ctx, searchQuery, map[string]any{"q": q.query}, &data); err != nil {
-			return nil, err
-		}
-		s.Me, s.RateRemaining = data.Viewer.Login, data.Rate.Remaining
-		for _, g := range data.Search.Nodes {
-			if g.URL != "" { // search can return non-PR nodes as empty objects
-				*q.out = append(*q.out, g.toPR())
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(queries))
+	for i, q := range queries {
+		wg.Go(func() {
+			var data struct {
+				Viewer struct {
+					Login string `json:"login"`
+				} `json:"viewer"`
+				Search struct{ Nodes []gqlPR } `json:"search"`
+				Rate   struct {
+					Remaining int `json:"remaining"`
+				} `json:"rateLimit"`
 			}
+			if errs[i] = c.graphql(ctx, searchQuery, map[string]any{"q": q.query}, &data); errs[i] != nil {
+				return
+			}
+			for _, g := range data.Search.Nodes {
+				if g.URL != "" { // search can return non-PR nodes as empty objects
+					*q.out = append(*q.out, g.toPR())
+				}
+			}
+			if i == len(queries)-1 {
+				s.Me, s.RateRemaining = data.Viewer.Login, data.Rate.Remaining
+			}
+		})
+	}
+	wg.Go(func() {
+		// A failed mentions call must not hide the review list, so only log it.
+		mentions, err := c.mentions(ctx, excludeOrgs)
+		if err != nil {
+			slog.Warn("fetch mentions", "err", err)
 		}
+		s.Mentions = mentions
+	})
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
 	}
-
-	// A failed mentions call must not hide the review list, so only log it.
-	mentions, err := c.mentions(ctx, excludeOrgs)
-	if err != nil {
-		slog.Warn("fetch mentions", "err", err)
-	}
-	s.Mentions = mentions
 	return s, nil
 }
 
