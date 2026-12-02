@@ -117,7 +117,7 @@ func (t *tray) onReady() {
 // openUI starts the web UI server on the first click, then opens it.
 func (t *tray) openUI() {
 	if t.uiURL == "" {
-		u, err := startUI(t.prList)
+		u, err := startUI(t.prList, t.graphInput, newEdgeStore(edgesPath()))
 		if err != nil {
 			slog.Warn("start ui", "err", err)
 			return
@@ -152,6 +152,15 @@ func (t *tray) prList(ctx context.Context, includeIdle, refresh bool) (PRList, e
 		return PRList{}, fmt.Errorf("honk did not poll GitHub yet")
 	}
 	return buildPRList(snap, time.Now(), t.settingsNow().Options(), includeIdle), nil
+}
+
+// graphInput is what the graph page shows: the last snapshot and the
+// dependency graph. It does not poll.
+func (t *tray) graphInput() graphInput {
+	t.mu.Lock()
+	snap, opt := t.snap, t.settings.Options()
+	t.mu.Unlock()
+	return graphInput{Snap: snap, Deps: t.depGraph(), Opt: opt, Now: time.Now()}
 }
 
 func (t *tray) poke() {
