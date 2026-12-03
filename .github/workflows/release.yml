@@ -1,0 +1,31 @@
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: arduino/setup-task@v2
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - run: task test
+      - run: task app VERSION=${GITHUB_REF_NAME#v}
+      - run: ditto -c -k --keepParent honk.app honk.zip
+      - run: gh release create "$GITHUB_REF_NAME" honk.zip --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

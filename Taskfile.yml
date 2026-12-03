@@ -5,6 +5,9 @@ vars:
   LABEL: dev.joeriddles.honk
   DEST: "{{.HOME}}/Applications"
   AGENT: "{{.HOME}}/Library/LaunchAgents/{{.LABEL}}.plist"
+  # The release workflow sets VERSION from the tag. A local build uses the last tag.
+  VERSION:
+    sh: git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' | grep . || echo 0.0.0
 
 tasks:
   # The web UI is a React app in web/. Go embeds its build, web/dist.
@@ -56,12 +59,16 @@ tasks:
 
   # A bundle with LSUIElement, so the app shows in the menubar and not in the
   # Dock. The ad-hoc signature gives macOS a stable identity for notifications.
+  # The binary is universal, so the app runs on Apple silicon and on Intel Macs.
   app:
-    deps: [build, icon]
+    deps: [web, icon]
     cmds:
       - rm -rf {{.APP}}
       - mkdir -p {{.APP}}/Contents/MacOS {{.APP}}/Contents/Resources
-      - cp honk {{.APP}}/Contents/MacOS/honk
+      - CGO_ENABLED=1 GOARCH=arm64 go build -o honk-arm64 .
+      - CGO_ENABLED=1 GOARCH=amd64 go build -o honk-amd64 .
+      - lipo -create -output {{.APP}}/Contents/MacOS/honk honk-arm64 honk-amd64
+      - rm honk-arm64 honk-amd64
       - cp honk.icns {{.APP}}/Contents/Resources/honk.icns
       - |
         cat > {{.APP}}/Contents/Info.plist <<'EOF'
@@ -74,7 +81,7 @@ tasks:
         <key>CFBundleDisplayName</key><string>honk</string>
         <key>CFBundleIconFile</key><string>honk</string>
         <key>CFBundlePackageType</key><string>APPL</string>
-        <key>CFBundleShortVersionString</key><string>0.1.0</string>
+        <key>CFBundleShortVersionString</key><string>{{.VERSION}}</string>
         <key>CFBundleVersion</key><string>1</string>
         <key>LSMinimumSystemVersion</key><string>12.0</string>
         <key>LSUIElement</key><true/>
