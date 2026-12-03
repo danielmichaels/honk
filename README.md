@@ -30,6 +30,12 @@ task install && open ~/Applications/honk.app
 
 The sounds are in Git LFS, so `go install` does not work.
 
+Apple does not notarize the [release](https://github.com/joeriddles/honk/releases/latest) app, so clear its quarantine flag before you open it:
+
+```bash
+xattr -dr com.apple.quarantine honk.app
+```
+
 ## The graph
 
 Click **Open Graph** in the menu.
