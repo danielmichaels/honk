@@ -623,8 +623,23 @@ button.link {
 }
 
 .reading {
-  padding: 4px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
   border-radius: 6px;
+  background: Canvas;
+  font-size: 13px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);
+}
+
+/* The loading state sits over the empty canvas, so the canvas keeps its size. */
+.canvas-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  overflow: auto;
   background: Canvas;
 }
 

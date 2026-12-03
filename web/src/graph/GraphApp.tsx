@@ -25,6 +25,7 @@ import {
   type OnNodeDrag,
   type OnNodesChange,
 } from "@xyflow/react";
+import { Loading, Spinner, type Step } from "../Loading.tsx";
 import { layout, type Layout } from "./layout.ts";
 import {
   applyEdit,
@@ -943,6 +944,14 @@ function GraphPage() {
   const noEdges = laid !== undefined && laid.view.edges.every((e) => e.hidden);
   const noDeps = graph !== undefined && graph.edges.length === 0 && graph.edits.manual.length === 0;
   const setToggle = <K extends keyof Toggles>(k: K, v: Toggles[K]) => setToggles((t) => ({ ...t, [k]: v }));
+  // Until the first poll, the first layout, and, for an empty view, the first
+  // read of the dependencies, the canvas is blank. The page says why.
+  const steps: Step[] = [
+    { label: "Find your PRs on GitHub", state: graph ? "done" : "now" },
+    { label: "Read go.mod files and PR bodies to link the PRs", state: !graph ? "todo" : graph.reading ? "now" : "done" },
+  ];
+  const waitingForLinks = graph?.reading === true && laid !== undefined && laid.nodes.length === 0;
+  const blank = !error && graph !== undefined && (laid === undefined || waitingForLinks);
 
   return (
     <div className="graph-page">
@@ -1024,7 +1033,7 @@ function GraphPage() {
           </button>
         </p>
       )}
-      {!graph && !error && <p className="none">Checking GitHub…</p>}
+      {!graph && !error && <Loading title="Checking GitHub for your PRs…" note="The first check after honk starts can take a minute." steps={steps} />}
       {graph && (
         <FanContext.Provider value={fan}>
         <UnhideContext.Provider value={unhide}>
@@ -1143,9 +1152,9 @@ function GraphPage() {
                   </button>
                 </Panel>
               )}
-              {graph.reading && (
-                <Panel position="top-center" className="none reading">
-                  Reading dependencies…
+              {graph.reading && !blank && (
+                <Panel position="top-center" className="reading" role="status">
+                  <Spinner /> Reading dependencies. More links can show.
                 </Panel>
               )}
               {toast && (
@@ -1171,6 +1180,21 @@ function GraphPage() {
                 </Panel>
               )}
             </ReactFlow>
+            {blank && (
+              <div className="canvas-loading">
+                {laid === undefined ? (
+                  <Loading title="Drawing the graph…" steps={steps} />
+                ) : (
+                  <Loading
+                    title="Reading dependencies…"
+                    note="No PR links to another PR yet. honk reads go.mod files and PR bodies to find which PRs wait on which. The graph fills in when it ends."
+                    steps={steps}
+                  >
+                    {toggles.scope === "linked" && <button onClick={() => setToggle("scope", "mine")}>Show your PRs while honk reads</button>}
+                  </Loading>
+                )}
+              </div>
+            )}
             {pickFrom && laid && (
               <ConnectPicker
                 key={pickFrom}
