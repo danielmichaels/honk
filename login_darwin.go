@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 )
 
-// The label is the same as in the Makefile, so `make login` and the menu
+// The label is the same as in Taskfile.yml, so `task login` and the menu
 // change the same LaunchAgent.
 const agentLabel = "dev.joeriddles.honk"
 

@@ -1,0 +1,732 @@
+:root {
+  color-scheme: light dark;
+  font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --muted: #888;
+  --line: color-mix(in srgb, currentColor 12%, transparent);
+  --repo: #868e96;
+  --exact: #1c7ed6;
+  --manual: #ae3ec9;
+  --body: #0ca678;
+  --bumped: #e8590c;
+  --stack: #f08c00;
+  --cycle: #e03131;
+  --error: #c92a2a;
+  --card: Canvas;
+  --card-border: color-mix(in srgb, currentColor 16%, transparent);
+}
+
+/* The edge colors match the palettes in GraphApp.tsx, which color the arrowheads. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --muted: #999;
+    --repo: #adb5bd;
+    --exact: #4dabf7;
+    --manual: #da77f2;
+    --body: #38d9a9;
+    --bumped: #ff922b;
+    --stack: #ffa94d;
+    --cycle: #ff6b6b;
+    --error: #ff8787;
+    --card: color-mix(in srgb, CanvasText 7%, Canvas);
+    --card-border: color-mix(in srgb, currentColor 24%, transparent);
+  }
+}
+
+body {
+  margin: 0;
+}
+
+.graph-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--line);
+}
+
+h1 {
+  margin: 0;
+  font-size: 24px;
+}
+
+.me,
+.nav {
+  color: var(--muted);
+}
+
+.nav:hover {
+  color: inherit;
+}
+
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-left: auto;
+  font-size: 13px;
+}
+
+.tools label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.none,
+.muted {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.graph-page > .none,
+.error {
+  padding: 0 24px;
+}
+
+.error {
+  color: var(--error);
+  white-space: pre-wrap;
+}
+
+button.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.canvas {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* The canvas has the page's color, so cards and boxes keep their contrast in both schemes. */
+.react-flow {
+  --xy-background-color: Canvas;
+}
+
+/* Nodes */
+
+.react-flow__node-repo,
+.react-flow__node-stack,
+.react-flow__node-pr {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.repo-box {
+  position: relative;
+  height: 100%;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 3%, Canvas);
+}
+
+.repo-head {
+  position: relative;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.repo-head .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-head .owner {
+  color: var(--muted);
+}
+
+.stack-box {
+  position: relative;
+  height: 100%;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--stack) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--stack) 6%, Canvas);
+}
+
+.stack-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--stack) 70%, CanvasText);
+}
+
+.stack-head .count {
+  margin-left: auto;
+  font-weight: normal;
+  color: var(--muted);
+}
+
+.stack-head .fan {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.stack-head .fan:hover {
+  background: color-mix(in srgb, var(--stack) 18%, transparent);
+}
+
+/* The cards under the top card of a folded stack. */
+.pile-layer {
+  position: absolute;
+  width: 260px;
+  height: 76px;
+  box-sizing: border-box;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: var(--card);
+}
+
+.card {
+  position: relative;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: var(--card);
+  font-size: 13px;
+}
+
+.card.reached {
+  border-style: dashed;
+}
+
+/* A node that the selection does not reach. */
+.react-flow__node.dim {
+  opacity: 0.45;
+}
+
+/* The ring of the node that has keyboard focus. It outranks React Flow's "outline: none". */
+.react-flow .react-flow__node.selectable:focus-visible {
+  outline: 2px solid var(--exact);
+  outline-offset: 3px;
+  border-radius: 8px;
+}
+
+.react-flow__node.selected .repo-box,
+.react-flow__node.selected .stack-box,
+.react-flow__node.selected .card {
+  border-color: var(--exact);
+  box-shadow: 0 0 0 1px var(--exact);
+}
+
+.card-top {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+
+.card .num {
+  color: var(--muted);
+}
+
+.card .title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card .open {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.card .open:hover {
+  color: inherit;
+}
+
+.card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.card .action {
+  font-weight: 600;
+  color: CanvasText;
+}
+
+.card .reason {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ci {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.ci.success {
+  background: #2f9e44;
+}
+
+.ci.failure,
+.ci.error {
+  background: #e03131;
+}
+
+.ci.pending,
+.ci.expected {
+  background: #f08c00;
+}
+
+.tag {
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+/* Handles: shown on hover. While a drag is on, a card's target handle covers
+   the card, and a box's covers its header, so a drop anywhere there connects. */
+
+.react-flow__handle {
+  width: 12px;
+  height: 12px;
+  border: 2px solid Canvas;
+  background: var(--muted);
+  opacity: 0;
+}
+
+.react-flow__node:hover .react-flow__handle,
+.connecting .react-flow__handle {
+  opacity: 1;
+}
+
+/* A port handle only marks where a laid-out edge ends. */
+.react-flow__handle.port,
+.react-flow__node:hover .react-flow__handle.port,
+.connecting .react-flow__handle.port {
+  width: 1px;
+  height: 1px;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.connecting .react-flow__handle.target:not(.port) {
+  inset: 0;
+  width: auto;
+  height: auto;
+  transform: none;
+  border-radius: inherit;
+  opacity: 0;
+}
+
+.connecting .react-flow__handle.target.connectingto.valid:not(.port) {
+  opacity: 0.15;
+  background: var(--exact);
+}
+
+/* Edges. Each kind has its own width and dash, so it does not depend on color alone. */
+
+.react-flow__edge .react-flow__edge-path {
+  stroke-width: 1.5;
+}
+
+/* Repo: thick and solid. */
+.react-flow__edge.repo .react-flow__edge-path {
+  stroke: var(--repo);
+  stroke-width: 3;
+}
+
+.react-flow__edge.repo.bumped .react-flow__edge-path {
+  stroke: var(--bumped);
+}
+
+/* Exact: thin and solid. Likely: thin, short dashes. */
+.react-flow__edge.exact .react-flow__edge-path {
+  stroke: var(--exact);
+}
+
+.react-flow__edge.likely .react-flow__edge-path {
+  stroke: var(--exact);
+  stroke-dasharray: 6 4;
+}
+
+/* Body, waits: long dashes. Body, mention: dash and dot. */
+.react-flow__edge.body .react-flow__edge-path {
+  stroke: var(--body);
+  stroke-width: 2;
+  stroke-dasharray: 14 4;
+}
+
+.react-flow__edge.body.mention .react-flow__edge-path {
+  stroke-width: 1.5;
+  stroke-dasharray: 10 3 2 3;
+}
+
+/* Yours: dash and two dots. */
+.react-flow__edge.manual .react-flow__edge-path {
+  stroke: var(--manual);
+  stroke-width: 2;
+  stroke-dasharray: 8 3 2 3 2 3;
+}
+
+.react-flow__edge.stack .react-flow__edge-path {
+  stroke: var(--stack);
+  stroke-width: 2;
+}
+
+/* An edge that closes a cycle: round red dots. */
+.react-flow__edge.cycle .react-flow__edge-path {
+  stroke: var(--cycle);
+  stroke-width: 2.5;
+  stroke-dasharray: 0.5 5;
+  stroke-linecap: round;
+}
+
+.react-flow__edge.hidden {
+  opacity: 0.4;
+}
+
+/* The repeated class outranks each kind's dash, such as .body.mention, so a hidden edge always looks hidden. */
+.react-flow__edge.hidden.hidden.hidden .react-flow__edge-path {
+  stroke-width: 1.5;
+  stroke-dasharray: 1 4;
+  stroke-linecap: round;
+}
+
+.react-flow__edge.dim {
+  opacity: 0.15;
+}
+
+.react-flow__edge.lit .react-flow__edge-path,
+.react-flow__edge.selected .react-flow__edge-path {
+  stroke-width: 3;
+}
+
+.react-flow__edge.cycle.lit .react-flow__edge-path,
+.react-flow__edge.cycle.selected .react-flow__edge-path {
+  stroke-width: 3.5;
+}
+
+/* A label takes the color of its edge, mixed toward the text color for contrast. */
+.edge-note {
+  --kind: var(--repo);
+  position: absolute;
+  pointer-events: all;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: Canvas;
+  color: color-mix(in srgb, var(--kind) 70%, CanvasText);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.edge-note.exact,
+.edge-note.likely {
+  --kind: var(--exact);
+}
+
+.edge-note.body {
+  --kind: var(--body);
+}
+
+.edge-note.manual {
+  --kind: var(--manual);
+}
+
+.edge-note.bumped {
+  --kind: var(--bumped);
+}
+
+.edge-note.cycle {
+  --kind: var(--cycle);
+}
+
+.edge-note.dim {
+  opacity: 0.3;
+}
+
+.unhide {
+  position: absolute;
+  pointer-events: all;
+  font-size: 11px;
+}
+
+/* Unhides the hidden edges inside a folded stack. */
+.unhide-inner {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: normal;
+}
+
+/* Panels */
+
+.legend,
+.edge-info {
+  display: flex;
+  gap: 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: Canvas;
+  font-size: 12px;
+}
+
+.legend span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legend line {
+  stroke-width: 1.5;
+}
+
+.legend .repo line {
+  stroke: var(--repo);
+  stroke-width: 3;
+}
+
+.legend .bumped line {
+  stroke: var(--bumped);
+  stroke-width: 3;
+}
+
+.legend .exact line {
+  stroke: var(--exact);
+}
+
+.legend .likely line {
+  stroke: var(--exact);
+  stroke-dasharray: 6 4;
+}
+
+.legend .body line {
+  stroke: var(--body);
+  stroke-width: 2;
+  stroke-dasharray: 14 4;
+}
+
+.legend .mention line {
+  stroke: var(--body);
+  stroke-dasharray: 10 3 2 3;
+}
+
+.legend .manual line {
+  stroke: var(--manual);
+  stroke-width: 2;
+  stroke-dasharray: 8 3 2 3 2 3;
+}
+
+.legend .stack line {
+  stroke: var(--stack);
+  stroke-width: 2;
+}
+
+.legend .cycle line {
+  stroke: var(--cycle);
+  stroke-width: 2.5;
+  stroke-dasharray: 0.5 5;
+  stroke-linecap: round;
+}
+
+.legend .hidden line {
+  stroke: var(--repo);
+  stroke-dasharray: 1 4;
+  stroke-linecap: round;
+  opacity: 0.6;
+}
+
+.edge-info {
+  flex-direction: column;
+  gap: 6px;
+  max-width: 360px;
+}
+
+.edge-info .quote {
+  margin: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--body);
+  font-style: italic;
+}
+
+.edge-info button {
+  align-self: flex-start;
+}
+
+.edge-info .cycle-note {
+  color: var(--cycle);
+}
+
+.edge-info .part {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.edge-info .hidden-part {
+  opacity: 0.6;
+}
+
+.edge-info .edge-buttons {
+  display: flex;
+  gap: 6px;
+}
+
+.toast {
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: CanvasText;
+  color: Canvas;
+  font-size: 13px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.2);
+}
+
+.reading {
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: Canvas;
+}
+
+.node-info {
+  max-width: 320px;
+}
+
+.node-info b {
+  font-weight: 600;
+}
+
+/* The Connect picker. */
+.picker {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 420px;
+  max-width: calc(100% - 32px);
+  padding: 12px;
+  transform: translateX(-50%);
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  background: var(--card);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.25);
+  font-size: 13px;
+}
+
+.picker-title b {
+  font-weight: 600;
+}
+
+.picker .toward {
+  display: flex;
+  gap: 4px;
+}
+
+.picker .toward button {
+  flex: 1;
+  padding: 4px 8px;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.picker .toward button[aria-pressed="true"] {
+  border-color: var(--manual);
+  background: color-mix(in srgb, var(--manual) 14%, transparent);
+  font-weight: 600;
+}
+
+.picker input {
+  padding: 6px 8px;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: Canvas;
+  color: inherit;
+  font: inherit;
+}
+
+.picker :focus-visible {
+  outline: 2px solid var(--exact);
+  outline-offset: 1px;
+}
+
+.picker ul {
+  max-height: 280px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.picker li {
+  display: flex;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.picker li[aria-selected="true"] {
+  background: color-mix(in srgb, var(--exact) 18%, transparent);
+}
+
+.picker li .title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+}
+
+.picker .hint {
+  font-size: 11px;
+}
+
+.picker:focus {
+  outline: none;
+}

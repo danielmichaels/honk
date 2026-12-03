@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,14 +27,33 @@ type PR struct {
 	Repo           string // owner/name
 	Author         string
 	IsDraft        bool
+	CreatedAt      time.Time
 	UpdatedAt      time.Time
 	ReviewDecision string // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, or "" when reviews are optional
 	Mergeable      string // MERGEABLE, CONFLICTING, UNKNOWN
 	CI             string // SUCCESS, FAILURE, ERROR, PENDING, EXPECTED, or "" when there is no CI
 	HeadOID        string
+	BaseOID        string // the tip of the base branch
 	RequestedUsers []string
 	RequestedTeams []string
 	Reviews        []Review // the latest review from each reviewer
+	Stack          Stack    // the zero Stack when the PR is not in a stack
+	Body           string   // only the poll's search gets it
+}
+
+// Stack is the place of a PR in a stack of PRs, such as one from `gh stack`.
+type Stack struct {
+	Number   int // unique in the repo
+	Position int // 1 is the PR closest to the base branch
+	Size     int
+}
+
+// Key identifies the stack across repos. It is "" when the PR is not in a stack.
+func (s Stack) Key(repo string) string {
+	if s.Number == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s#%d", repo, s.Number)
 }
 
 // Review is the latest review of one reviewer.
@@ -145,7 +165,7 @@ func NewClient(token string) *Client {
 
 const prFields = `
 fragment pr on PullRequest {
-  url title number isDraft updatedAt reviewDecision mergeable headRefOid
+  url title number isDraft createdAt updatedAt reviewDecision mergeable headRefOid baseRefOid
   repository { nameWithOwner }
   author { login }
   reviewRequests(first: 25) {
@@ -155,6 +175,7 @@ fragment pr on PullRequest {
     nodes { author { login } state submittedAt commit { oid } }
   }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+  stackEntry { position stack { number size } }
 }`
 
 // searchQuery runs one search per call. One call with three large searches
@@ -162,7 +183,7 @@ fragment pr on PullRequest {
 const searchQuery = `
 query($q: String!) {
   viewer { login }
-  search(type: ISSUE, first: 50, query: $q) { nodes { ...pr } }
+  search(type: ISSUE, first: 50, query: $q) { nodes { ...pr ... on PullRequest { body } } }
   rateLimit { remaining }
 }` + prFields
 
@@ -171,10 +192,13 @@ type gqlPR struct {
 	Title          string    `json:"title"`
 	Number         int       `json:"number"`
 	IsDraft        bool      `json:"isDraft"`
+	CreatedAt      time.Time `json:"createdAt"`
 	UpdatedAt      time.Time `json:"updatedAt"`
 	ReviewDecision string    `json:"reviewDecision"`
 	Mergeable      string    `json:"mergeable"`
 	HeadRefOid     string    `json:"headRefOid"`
+	BaseRefOid     string    `json:"baseRefOid"`
+	Body           string    `json:"body"`
 	Repository     struct {
 		NameWithOwner string `json:"nameWithOwner"`
 	} `json:"repository"`
@@ -211,6 +235,13 @@ type gqlPR struct {
 			} `json:"commit"`
 		} `json:"nodes"`
 	} `json:"commits"`
+	StackEntry *struct {
+		Position int `json:"position"`
+		Stack    struct {
+			Number int `json:"number"`
+			Size   int `json:"size"`
+		} `json:"stack"`
+	} `json:"stackEntry"`
 }
 
 func (g gqlPR) toPR() PR {
@@ -220,10 +251,13 @@ func (g gqlPR) toPR() PR {
 		Number:         g.Number,
 		Repo:           g.Repository.NameWithOwner,
 		IsDraft:        g.IsDraft,
+		CreatedAt:      g.CreatedAt,
 		UpdatedAt:      g.UpdatedAt,
 		ReviewDecision: g.ReviewDecision,
 		Mergeable:      g.Mergeable,
 		HeadOID:        g.HeadRefOid,
+		BaseOID:        g.BaseRefOid,
+		Body:           g.Body,
 	}
 	if g.Author != nil {
 		p.Author = g.Author.Login
@@ -250,6 +284,9 @@ func (g gqlPR) toPR() PR {
 	if len(g.Commits.Nodes) > 0 && g.Commits.Nodes[0].Commit.StatusCheckRollup != nil {
 		p.CI = g.Commits.Nodes[0].Commit.StatusCheckRollup.State
 	}
+	if e := g.StackEntry; e != nil {
+		p.Stack = Stack{Number: e.Stack.Number, Position: e.Position, Size: e.Stack.Size}
+	}
 	return p
 }
 
@@ -263,77 +300,104 @@ func (c *Client) Fetch(ctx context.Context, excludeOrgs []string) (*Snapshot, er
 	}
 	base := b.String()
 
+	// The searches and the mentions call do not depend on each other, so they run at the same time.
 	s := &Snapshot{}
-	for _, q := range []struct {
+	queries := []struct {
 		query string
 		out   *[]PR
 	}{
 		{base + " review-requested:@me", &s.ReviewRequests},
 		{base + " reviewed-by:@me -author:@me -review-requested:@me", &s.Reviewed},
 		{base + " author:@me sort:updated-desc", &s.Mine},
-	} {
-		var data struct {
-			Viewer struct {
-				Login string `json:"login"`
-			} `json:"viewer"`
-			Search struct{ Nodes []gqlPR } `json:"search"`
-			Rate   struct {
-				Remaining int `json:"remaining"`
-			} `json:"rateLimit"`
-		}
-		if err := c.graphql(ctx, searchQuery, map[string]any{"q": q.query}, &data); err != nil {
-			return nil, err
-		}
-		s.Me, s.RateRemaining = data.Viewer.Login, data.Rate.Remaining
-		for _, g := range data.Search.Nodes {
-			if g.URL != "" { // search can return non-PR nodes as empty objects
-				*q.out = append(*q.out, g.toPR())
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(queries))
+	for i, q := range queries {
+		wg.Go(func() {
+			var data struct {
+				Viewer struct {
+					Login string `json:"login"`
+				} `json:"viewer"`
+				Search struct{ Nodes []gqlPR } `json:"search"`
+				Rate   struct {
+					Remaining int `json:"remaining"`
+				} `json:"rateLimit"`
 			}
+			if errs[i] = c.graphql(ctx, searchQuery, map[string]any{"q": q.query}, &data); errs[i] != nil {
+				return
+			}
+			for _, g := range data.Search.Nodes {
+				if g.URL != "" { // search can return non-PR nodes as empty objects
+					*q.out = append(*q.out, g.toPR())
+				}
+			}
+			if i == len(queries)-1 {
+				s.Me, s.RateRemaining = data.Viewer.Login, data.Rate.Remaining
+			}
+		})
+	}
+	wg.Go(func() {
+		// A failed mentions call must not hide the review list, so only log it.
+		mentions, err := c.mentions(ctx, excludeOrgs)
+		if err != nil {
+			slog.Warn("fetch mentions", "err", err)
 		}
+		s.Mentions = mentions
+	})
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
 	}
-
-	// A failed mentions call must not hide the review list, so only log it.
-	mentions, err := c.mentions(ctx, excludeOrgs)
-	if err != nil {
-		slog.Warn("fetch mentions", "err", err)
-	}
-	s.Mentions = mentions
 	return s, nil
 }
 
 func (c *Client) graphql(ctx context.Context, query string, vars map[string]any, out any) error {
+	partial, err := c.graphqlPartial(ctx, query, vars, out)
+	// Orgs with SAML SSO that the token cannot see give partial errors.
+	// Keep the data from the other orgs.
+	for _, e := range partial {
+		slog.Warn("graphql", "type", e.Type, "msg", e.Message)
+	}
+	return err
+}
+
+// gqlError is one error in a GraphQL answer. Path names the field that
+// failed, such as ["p3", "issueOrPullRequest"].
+type gqlError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Path    []any  `json:"path"`
+}
+
+func (e gqlError) Error() string { return fmt.Sprintf("%s: %s", e.Type, e.Message) }
+
+// graphqlPartial is graphql without the log. It gives the partial errors
+// of an answer that has data.
+func (c *Client) graphqlPartial(ctx context.Context, query string, vars map[string]any, out any) ([]gqlError, error) {
 	body, _ := json.Marshal(map[string]any{"query": query, "variables": vars})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiBase+"/graphql", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	raw, err := c.do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var resp struct {
 		Data   json.RawMessage `json:"data"`
-		Errors []struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"errors"`
+		Errors []gqlError      `json:"errors"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return fmt.Errorf("decode graphql: %w", err)
-	}
-	// Orgs with SAML SSO that the token cannot see give partial errors.
-	// Keep the data from the other orgs.
-	for _, e := range resp.Errors {
-		slog.Warn("graphql", "type", e.Type, "msg", e.Message)
+		return nil, fmt.Errorf("decode graphql: %w", err)
 	}
 	if len(resp.Data) == 0 || string(resp.Data) == "null" {
 		if len(resp.Errors) > 0 {
-			return fmt.Errorf("graphql: %s", resp.Errors[0].Message)
+			return nil, fmt.Errorf("graphql: %s", resp.Errors[0].Message)
 		}
-		return errors.New("graphql: empty response")
+		return nil, errors.New("graphql: empty response")
 	}
-	return json.Unmarshal(resp.Data, out)
+	return resp.Errors, json.Unmarshal(resp.Data, out)
 }
 
 func (c *Client) mentions(ctx context.Context, excludeOrgs []string) ([]Mention, error) {

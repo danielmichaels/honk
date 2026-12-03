@@ -53,6 +53,10 @@ func OpenURL(u string) {
 		slog.Warn("refuse to open a non-GitHub URL", "url", u)
 		return
 	}
+	openBrowser(u)
+}
+
+func openBrowser(u string) {
 	name := "xdg-open"
 	if runtime.GOOS == "darwin" {
 		name = "open"

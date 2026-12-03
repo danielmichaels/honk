@@ -44,6 +44,7 @@ type Action struct {
 	Reason    string
 	UpdatedAt time.Time
 	Incoming  bool // true when someone else waits on you
+	Stack     Stack
 }
 
 // Key is the identity of an action. A change of kind on the same PR is a new action.
@@ -52,6 +53,11 @@ func (a Action) Key() string { return a.URL + "#" + string(a.Kind) }
 type Options struct {
 	StaleAfter time.Duration // skip PRs with no update for this long; 0 keeps all
 	TeamHonk   bool
+}
+
+// Idle is true when a PR last updated at updated is too old for the menu.
+func (o Options) Idle(updated, now time.Time) bool {
+	return o.StaleAfter > 0 && now.Sub(updated) > o.StaleAfter
 }
 
 // Decide turns a snapshot into a list of actions. It is a pure function, so the
@@ -66,7 +72,7 @@ func Decide(s *Snapshot, now time.Time, opt Options) []Action {
 		seen[a.URL] = true
 		out = append(out, a)
 	}
-	stale := func(t time.Time) bool { return opt.StaleAfter > 0 && now.Sub(t) > opt.StaleAfter }
+	stale := func(t time.Time) bool { return opt.Idle(t, now) }
 
 	// 1. Someone asked you for a review.
 	for _, p := range s.ReviewRequests {
@@ -124,12 +130,55 @@ func Decide(s *Snapshot, now time.Time, opt Options) []Action {
 		}
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
+	// Group each menu section on its own, so a stack does not span two sections.
+	n := sort.Search(len(out), func(i int) bool { return !out[i].Incoming })
+	stackOf := func(a Action) (string, int) { return a.Stack.Key(a.Repo), a.Stack.Position }
+	groupStacks(out[:n], stackOf)
+	groupStacks(out[n:], stackOf)
 	return out
+}
+
+// groupStacks puts the stacks first, and the items that are not in a stack
+// after them. The PRs of one stack go next to each other, bottom first. The
+// stacks, and the other items, keep their order from the first PR of each.
+// stackOf gives the stack key, or "" when the item is not in a stack.
+func groupStacks[T any](xs []T, stackOf func(T) (key string, position int)) {
+	type item struct {
+		x         T
+		stacked   bool
+		rank, pos int
+	}
+	items := make([]item, len(xs))
+	first := map[string]int{}
+	for i, x := range xs {
+		k, pos := stackOf(x)
+		rank := i
+		if k != "" {
+			if f, ok := first[k]; ok {
+				rank = f
+			} else {
+				first[k] = i
+			}
+		}
+		items[i] = item{x, k != "", rank, pos}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].stacked != items[j].stacked {
+			return items[i].stacked
+		}
+		if items[i].rank != items[j].rank {
+			return items[i].rank < items[j].rank
+		}
+		return items[i].pos < items[j].pos
+	})
+	for i, it := range items {
+		xs[i] = it.x
+	}
 }
 
 func action(p PR, k Kind, incoming bool, reason string) Action {
 	return Action{Kind: k, URL: p.URL, Repo: p.Repo, Number: p.Number, Title: p.Title,
-		Reason: reason, UpdatedAt: p.UpdatedAt, Incoming: incoming}
+		Reason: reason, UpdatedAt: p.UpdatedAt, Incoming: incoming, Stack: p.Stack}
 }
 
 func latestReviewBy(p PR, login string) (Review, bool) {
