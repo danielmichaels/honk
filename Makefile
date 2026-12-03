@@ -3,7 +3,7 @@ LABEL   := dev.joeriddles.honk
 DEST    := $(HOME)/Applications
 AGENT   := $(HOME)/Library/LaunchAgents/$(LABEL).plist
 
-.PHONY: build test check sound app install login logout clean
+.PHONY: build test check sound app install login logout mcp clean
 
 build:
 	go build -o honk .
@@ -75,6 +75,12 @@ login: install
 	launchctl bootout gui/$$(id -u) $(AGENT) 2>/dev/null || true
 	launchctl bootstrap gui/$$(id -u) $(AGENT)
 	@echo "honk now starts at login."
+
+# Add honk to Claude Code as an MCP server for all your projects.
+mcp: install
+	claude mcp remove --scope user honk 2>/dev/null || true
+	claude mcp add --scope user honk -- $(DEST)/$(APP)/Contents/MacOS/honk -mcp
+	@echo "Ask Claude Code: check on my open PRs."
 
 logout:
 	launchctl bootout gui/$$(id -u) $(AGENT) 2>/dev/null || true

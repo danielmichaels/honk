@@ -76,7 +76,19 @@ Change everything in honk's menu, under **Settings**. A change works at once. ho
 | Honk for team reviews | Off | Honk, and not only list, when someone asks your team for a review. |
 | Start at login | | Adds or removes the LaunchAgent that starts honk at login. |
 
-Two flags help when you test: `honk -check` prints what waits on you, then exits. `honk -test-sound` plays both sounds.
+## Claude Code
+
+honk is also an MCP server. Claude Code can then tell you what waits on you. Add it with:
+
+```bash
+make mcp
+```
+
+This installs honk.app and runs `claude mcp add --scope user honk -- ~/Applications/honk.app/Contents/MacOS/honk -mcp`. Then ask Claude Code "check on my open PRs".
+
+The server has one tool, `list_prs`. It polls GitHub on each call, so the menubar app does not have to run. It gives the menu's two sections, and also your other open PRs, with what each one waits on. It uses your settings, so it skips the same orgs and idle PRs. Ask for idle PRs, and the tool lists them too. The tool only reads. It does not mark actions as seen, so it does not stop a honk.
+
+Two flags help when you test: `honk -check` prints what waits on you, then exits. `honk -test-sound` plays both sounds. `honk -mcp` runs the MCP server on stdio.
 
 ## Code
 
