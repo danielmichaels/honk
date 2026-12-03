@@ -175,8 +175,9 @@ func buildGraph(in graphInput) Graph {
 			scope = ScopeMine
 		}
 		n := card(p, scope)
-		n.Idle = in.Opt.Idle(p.UpdatedAt, in.Now)
-		if a, ok := actions[p.URL]; ok {
+		a, acted := actions[p.URL]
+		n.Idle = !acted && in.Opt.Idle(p.UpdatedAt, in.Now)
+		if acted {
 			n.Action, n.Icon, n.Reason = string(a.Kind), kindIcon[a.Kind], a.Reason
 		}
 		addPR(n, p.Stack)

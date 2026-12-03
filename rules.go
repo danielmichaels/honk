@@ -45,6 +45,46 @@ type Action struct {
 	UpdatedAt time.Time
 	Incoming  bool // true when someone else waits on you
 	Stack     Stack
+	CreatedAt time.Time // when the PR opened; zero for a mention
+	WaitSince time.Time // when honk first saw the action; zero until the caller sets it
+	Approved  bool
+	CI        string // as in PR.CI
+}
+
+// Slow PRs get a turtle. Someone who waits on you waits a shorter time than
+// your own PR, because you can act on theirs at once.
+const (
+	slowWait = 3 * 24 * time.Hour
+	slowAge  = 7 * 24 * time.Hour
+)
+
+// Age is how long the action waited on you when someone else waits, or the
+// age of the PR when it is yours. It is 0 when honk does not know.
+func (a Action) Age(now time.Time) time.Duration {
+	start := a.CreatedAt
+	if a.Incoming {
+		start = a.WaitSince
+	}
+	if start.IsZero() {
+		return 0
+	}
+	return now.Sub(start)
+}
+
+// Slow is true when the action gets a turtle.
+func (a Action) Slow(now time.Time) bool {
+	limit := slowAge
+	if a.Incoming {
+		limit = slowWait
+	}
+	return a.Age(now) >= limit
+}
+
+// SetWaits sets WaitSince on each action from seen, the first time honk saw it.
+func SetWaits(as []Action, seen map[string]time.Time) {
+	for i := range as {
+		as[i].WaitSince = seen[as[i].Key()]
+	}
 }
 
 // Key is the identity of an action. A change of kind on the same PR is a new action.
@@ -74,12 +114,14 @@ func Decide(s *Snapshot, now time.Time, opt Options) []Action {
 	}
 	stale := func(t time.Time) bool { return opt.Idle(t, now) }
 
-	// 1. Someone asked you for a review.
+	// 1. Someone asked you for a review. A request to you never goes idle:
+	// the author waits on you, and an old request needs you most.
 	for _, p := range s.ReviewRequests {
-		if p.IsDraft || stale(p.UpdatedAt) || strings.EqualFold(p.Author, s.Me) {
+		direct := containsFold(p.RequestedUsers, s.Me)
+		if p.IsDraft || (!direct && stale(p.UpdatedAt)) || strings.EqualFold(p.Author, s.Me) {
 			continue
 		}
-		if containsFold(p.RequestedUsers, s.Me) {
+		if direct {
 			add(action(p, KindReview, true, "@"+p.Author+" asked you to review"))
 		} else {
 			add(action(p, KindTeamReview, true, "review requested from "+teamList(p.RequestedTeams)))
@@ -87,9 +129,9 @@ func Decide(s *Snapshot, now time.Time, opt Options) []Action {
 	}
 
 	// 2. You asked for changes, and the author pushed new commits since then.
-	// Your review still blocks the merge, so it is your turn again.
+	// Your review still blocks the merge, so it is your turn again, idle or not.
 	for _, p := range s.Reviewed {
-		if p.IsDraft || stale(p.UpdatedAt) {
+		if p.IsDraft {
 			continue
 		}
 		r, ok := latestReviewBy(p, s.Me)
@@ -178,7 +220,8 @@ func groupStacks[T any](xs []T, stackOf func(T) (key string, position int)) {
 
 func action(p PR, k Kind, incoming bool, reason string) Action {
 	return Action{Kind: k, URL: p.URL, Repo: p.Repo, Number: p.Number, Title: p.Title,
-		Reason: reason, UpdatedAt: p.UpdatedAt, Incoming: incoming, Stack: p.Stack}
+		Reason: reason, UpdatedAt: p.UpdatedAt, Incoming: incoming, Stack: p.Stack,
+		CreatedAt: p.CreatedAt, Approved: approved(p), CI: p.CI}
 }
 
 func latestReviewBy(p PR, login string) (Review, bool) {
