@@ -1318,3 +1318,19 @@ export function tabOrder(nodes: { id: string; parent?: string; x: number; y: num
   walk(undefined);
   return out;
 }
+
+// findNodes gives the nodes on the canvas that hold each word of the query,
+// in the order of ids. A PR matches by repo, number, title or author, and a
+// box by its repo. A PR that a folded stack hides shows as its stack.
+export function findNodes(v: View, ids: string[], query: string): string[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const has = (text: string) => words.every((w) => text.toLowerCase().includes(w));
+  const pile = new Map(v.stacks.filter((s) => s.folded).flatMap((s) => s.members.slice(1).map((m) => [m, s.id] as const)));
+  const hits = new Set<string>();
+  for (const r of v.repos) if (has(`${r.id} ${r.name}`)) hits.add(r.id);
+  for (const p of v.prs) {
+    if (has(`${p.repo}#${p.number} ${p.title} ${p.author ?? ""}`)) hits.add(pile.get(p.id) ?? p.id);
+  }
+  return ids.filter((id) => hits.has(id));
+}

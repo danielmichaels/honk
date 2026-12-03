@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { Loading } from "./Loading.tsx";
 
 // The JSON of GET /api/prs. It matches PRList in mcp.go.
 type PRItem = {
@@ -68,7 +69,9 @@ export default function App() {
         </button>
       </header>
       {error && <p className="error">{error}</p>}
-      {!list && !error && <p className="none">Checking GitHub…</p>}
+      {!list && !error && (
+        <Loading title="Checking GitHub for your PRs…" note="The first check after honk starts can take a minute." />
+      )}
       {list && (
         <>
           <Section title="Waiting on you" items={list.waiting_on_you} />

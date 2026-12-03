@@ -623,8 +623,23 @@ button.link {
 }
 
 .reading {
-  padding: 4px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
   border-radius: 6px;
+  background: Canvas;
+  font-size: 13px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);
+}
+
+/* The loading state sits over the empty canvas, so the canvas keeps its size. */
+.canvas-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  overflow: auto;
   background: Canvas;
 }
 
@@ -729,4 +744,81 @@ button.link {
 
 .picker:focus {
   outline: none;
+}
+
+/* The find bar. */
+.find {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  background: var(--card);
+  box-shadow: 0 2px 12px rgb(0 0 0 / 0.18);
+  font-size: 13px;
+}
+
+.find input {
+  width: 220px;
+  padding: 4px 8px;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: Canvas;
+  color: inherit;
+  font: inherit;
+}
+
+.find :focus-visible {
+  outline: 2px solid var(--exact);
+  outline-offset: 1px;
+}
+
+.find .count {
+  min-width: 68px;
+  font-size: 12px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.find button {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.find button:hover:not(:disabled) {
+  background: var(--line);
+}
+
+.find button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* While the find bar has text, the nodes that do not match fade, and so do the edges. */
+.react-flow__node.miss {
+  opacity: 0.2;
+}
+
+.canvas.finding .react-flow__edge {
+  opacity: 0.2;
+}
+
+.react-flow__node.found .repo-box,
+.react-flow__node.found .stack-box,
+.react-flow__node.found .card {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--stack) 60%, transparent);
+}
+
+.react-flow__node.current .repo-box,
+.react-flow__node.current .stack-box,
+.react-flow__node.current .card {
+  box-shadow: 0 0 0 3px var(--stack);
 }

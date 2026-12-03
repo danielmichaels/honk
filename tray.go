@@ -79,8 +79,12 @@ func (t *tray) onReady() {
 			}
 		}()
 	}
+	// Until the first poll ends, the menu says that honk checks GitHub.
+	t.rows[0].item.SetTitle("Checking GitHub for your PRs…")
+	t.rows[0].item.Disable()
+	t.rows[0].item.Show()
 	systray.AddSeparator()
-	t.status = systray.AddMenuItem("Starting…", "")
+	t.status = systray.AddMenuItem("Not checked yet", "")
 	t.status.Disable()
 	openUI := systray.AddMenuItem("Open UI", "Show your PRs in the browser")
 	openGraph := systray.AddMenuItem("Open Graph", "Show how your PRs depend on each other")
@@ -333,6 +337,13 @@ func (t *tray) fail(err error) {
 		msg = msg[:80] + "…"
 	}
 	t.status.SetTitle("Error: " + msg)
+
+	// Before the first poll, the top row still says that honk checks GitHub.
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.snap == nil {
+		t.rows[0].item.SetTitle("honk cannot check GitHub. The error is below.")
+	}
 }
 
 func (t *tray) save() {

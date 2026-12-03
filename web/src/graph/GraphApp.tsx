@@ -25,12 +25,14 @@ import {
   type OnNodeDrag,
   type OnNodesChange,
 } from "@xyflow/react";
+import { Loading, Spinner, type Step } from "../Loading.tsx";
 import { layout, type Layout } from "./layout.ts";
 import {
   applyEdit,
   connectTargets,
   cycleEdges,
   edgeOf,
+  findNodes,
   hasManual,
   filterGraph,
   hiddenParts,
@@ -60,6 +62,7 @@ import {
   ConnectPicker,
   DepEdgeView,
   FanContext,
+  FindBar,
   PRCard,
   RepoBox,
   StackBox,
@@ -147,6 +150,10 @@ const POLL = { early: 3_000, fast: 5_000, normal: 60_000, readingFor: 180_000, r
 // A toast tells of a change, and can undo it for a short time.
 type Toast = { text: string; undo: GraphEdit[] };
 const TOAST_MS = 8_000;
+
+// A move holds the places of the nodes before one drag, so Cmd+Z can put them back.
+type Move = GraphEdit[];
+const UNDO_MAX = 50;
 
 // A browser with storage off, or with a full quota, throws. The page then
 // keeps its state only until it closes.
@@ -252,7 +259,12 @@ function GraphPage() {
   // refocus is the node that gets the focus back when the edge of a pick
   // lays out the page again. The next layout uses it once.
   const refocus = useRef<{ id: string; until: number }>(undefined);
-  const { fitView, getNode } = useReactFlow<GraphNode, DepEdge>();
+  // find is the text of the find bar, or undefined while the bar is closed.
+  const [find, setFind] = useState<string>();
+  const [findAt, setFindAt] = useState(0);
+  const findInput = useRef<HTMLInputElement>(null);
+  const moves = useRef<Move[]>([]);
+  const { fitView, getNode, getInternalNode, getZoom, setCenter } = useReactFlow<GraphNode, DepEdge>();
   const fitted = useRef(false);
   // An edit answers with the edits after it. A poll that was under way when
   // an edit was sent or landed holds older edits, so the page drops it.
@@ -577,21 +589,87 @@ function GraphPage() {
     return { ends, lit, nodes };
   }, [laid, focus]);
 
+  // hits are the nodes that the find bar matches, in the order that Tab visits them.
+  const hits = useMemo(
+    () => (laid && find ? findNodes(laid.view, tabOrder(laid.nodes), find) : []),
+    [laid, find],
+  );
+  const hit = hits.length > 0 ? hits[Math.min(findAt, hits.length - 1)] : undefined;
+  const finding = find !== undefined && find.trim() !== "";
+
+  // centerOn moves the view to a node, and keeps the zoom unless the node is too small to read.
+  const centerOn = useCallback(
+    (id: string) => {
+      const n = getInternalNode(id);
+      if (!n) return;
+      const { x, y } = n.internals.positionAbsolute;
+      const w = n.measured.width ?? 0;
+      const h = n.measured.height ?? 0;
+      setCenter(x + w / 2, y + h / 2, { zoom: Math.max(getZoom(), 0.8), duration: 250 });
+    },
+    [getInternalNode, getZoom, setCenter],
+  );
+
+  // Each new text of the find bar goes to its first match.
+  useEffect(() => setFindAt(0), [find]);
+  useEffect(() => {
+    if (hit !== undefined) centerOn(hit);
+  }, [hit, centerOn]);
+
+  const stepFind = useCallback(
+    (step: number) => hits.length > 0 && setFindAt((i) => (Math.min(i, hits.length - 1) + step + hits.length) % hits.length),
+    [hits.length],
+  );
+
+  // closeFind gives the focus to the current match, which then becomes the selection.
+  const closeFind = useCallback(() => {
+    setFind(undefined);
+    if (hit !== undefined) requestAnimationFrame(() => focusNode(hit));
+  }, [hit, focusNode]);
+
+  // Cmd+F, or Ctrl+F, opens the find bar, or selects its text when it is open.
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key.toLowerCase() !== "f" || !(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
+      if (picking !== undefined) return;
+      ev.preventDefault();
+      setFind((f) => f ?? "");
+      requestAnimationFrame(() => findInput.current?.select());
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [picking]);
+
   // A node that the selection does not reach fades a little. A card is near
   // when its stack or box is, and a box or stack when one of its nodes is.
+  // While the find bar has text, a node fades more when it does not match,
+  // unless it holds a match.
   useEffect(() => {
     if (!laid) return;
     const parent = new Map(laid.nodes.map((n) => [n.id, n.parent]));
     const shown = new Set(near.nodes);
     for (const id of near.nodes) for (let p = parent.get(id); p !== undefined; p = parent.get(p)) shown.add(p);
     const isNear = (id: string) => shown.has(id) || near.nodes.has(parent.get(id) ?? "");
+    const found = new Set(hits);
+    const holds = new Set<string>();
+    for (const id of hits) for (let p = parent.get(id); p !== undefined; p = parent.get(p)) holds.add(p);
     setNodes((prev) =>
       prev.map((n) => {
-        const cls = focus !== undefined && !isNear(n.id) ? "dim" : undefined;
+        const cls = finding
+          ? n.id === hit
+            ? "found current"
+            : found.has(n.id)
+              ? "found"
+              : holds.has(n.id)
+                ? undefined
+                : "miss"
+          : focus !== undefined && !isNear(n.id)
+            ? "dim"
+            : undefined;
         return n.className === cls ? n : { ...n, className: cls };
       }),
     );
-  }, [laid, focus, near, setNodes]);
+  }, [laid, focus, near, hits, hit, finding, setNodes]);
 
   // Esc clears the selection, as a click on the empty canvas does.
   useEffect(() => {
@@ -771,17 +849,26 @@ function GraphPage() {
   // A drag of a card in a stack moves the stack. React Flow moves the card
   // by the pointer from where the drag started, so the stack moves by as much.
   const pileDrag = useRef<PileStart>({ cards: new Map(), stacks: new Map() });
+  // dragBefore holds the places of the dragged nodes when the drag started.
+  const dragBefore = useRef<Record<string, GraphEdit>>({});
 
   const onNodeDragStart: OnNodeDrag<GraphNode> = useCallback(
     (_, __, dragged) => {
       const start: PileStart = { cards: new Map(), stacks: new Map() };
+      const before: Record<string, GraphEdit> = {};
+      const keep = (n: GraphNode) => {
+        before[n.id] = { op: "move", id: n.id, parent: n.parentId ?? "", x: n.position.x, y: n.position.y };
+      };
       for (const n of dragged) {
+        keep(n);
         const s = n.type === "pr" && n.parentId && isStack(n.parentId) ? getNode(n.parentId) : undefined;
         if (!s) continue;
+        keep(s);
         start.cards.set(n.id, { stack: s.id, at: n.position });
         start.stacks.set(s.id, s.position);
       }
       pileDrag.current = start;
+      dragBefore.current = before;
     },
     [getNode],
   );
@@ -804,16 +891,46 @@ function GraphPage() {
       pileDrag.current = { cards: new Map(), stacks: new Map() };
       const ids = pileMoves(start, moved.map((n) => ({ id: n.id }))).map((m) => m.id);
       const nodes = ids.map((id) => getNode(id)).filter((n) => n !== undefined);
+      const before = dragBefore.current;
+      dragBefore.current = {};
+      // A click on a node is a drag that moves nothing, so it does not go on the undo stack.
+      const changed = nodes.filter((n) => {
+        const b = before[n.id];
+        return !(b?.op === "move" && b.x === n.position.x && b.y === n.position.y);
+      });
+      if (changed.length === 0) return;
       const res = await edit(
-        ...nodes.map((n): GraphEdit => ({ op: "move", id: n.id, parent: n.parentId ?? "", x: n.position.x, y: n.position.y })),
+        ...changed.map((n): GraphEdit => ({ op: "move", id: n.id, parent: n.parentId ?? "", x: n.position.x, y: n.position.y })),
       );
+      if (res.ok) {
+        const undo = changed.flatMap((n) => (before[n.id] ? [before[n.id]] : []));
+        if (undo.length > 0) moves.current = [...moves.current, undo].slice(-UNDO_MAX);
+      }
       // A new layout object makes the nodes go back to their laid places.
       if (!res.ok) setLaid((l) => l && { ...l });
     },
     [edit, getNode],
   );
 
+  // Cmd+Z, or Ctrl+Z, puts the nodes of the last drag back where they were.
+  // In a text field the key undoes the typing, as usual.
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key.toLowerCase() !== "z" || !(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
+      if ((ev.target as HTMLElement).closest?.("input, textarea, select, [contenteditable]")) return;
+      const last = moves.current.pop();
+      if (!last) return;
+      ev.preventDefault();
+      edit(...last).then((res) => {
+        if (!res.ok) setLaid((l) => l && { ...l });
+      });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [edit]);
+
   const resetLayout = useCallback(async () => {
+    moves.current = [];
     fitted.current = false;
     await edit({ op: "reset_places" });
     setEpoch((n) => n + 1);
@@ -827,6 +944,14 @@ function GraphPage() {
   const noEdges = laid !== undefined && laid.view.edges.every((e) => e.hidden);
   const noDeps = graph !== undefined && graph.edges.length === 0 && graph.edits.manual.length === 0;
   const setToggle = <K extends keyof Toggles>(k: K, v: Toggles[K]) => setToggles((t) => ({ ...t, [k]: v }));
+  // Until the first poll, the first layout, and, for an empty view, the first
+  // read of the dependencies, the canvas is blank. The page says why.
+  const steps: Step[] = [
+    { label: "Find your PRs on GitHub", state: graph ? "done" : "now" },
+    { label: "Read go.mod files and PR bodies to link the PRs", state: !graph ? "todo" : graph.reading ? "now" : "done" },
+  ];
+  const waitingForLinks = graph?.reading === true && laid !== undefined && laid.nodes.length === 0;
+  const blank = !error && graph !== undefined && (laid === undefined || waitingForLinks);
 
   return (
     <div className="graph-page">
@@ -908,11 +1033,11 @@ function GraphPage() {
           </button>
         </p>
       )}
-      {!graph && !error && <p className="none">Checking GitHub…</p>}
+      {!graph && !error && <Loading title="Checking GitHub for your PRs…" note="The first check after honk starts can take a minute." steps={steps} />}
       {graph && (
         <FanContext.Provider value={fan}>
         <UnhideContext.Provider value={unhide}>
-          <div className={`canvas${connecting ? " connecting" : ""}`} onFocus={onCanvasFocus} onKeyDownCapture={onCanvasKeyCapture} onKeyDown={onCanvasKey}>
+          <div className={`canvas${connecting ? " connecting" : ""}${finding ? " finding" : ""}`} onFocus={onCanvasFocus} onKeyDownCapture={onCanvasKeyCapture} onKeyDown={onCanvasKey}>
             {/* React Flow 13 follows the system color scheme by itself: it has no colorMode="system". */}
             <ReactFlow
               nodes={nodes}
@@ -936,6 +1061,19 @@ function GraphPage() {
               proOptions={{ hideAttribution: true }}
             >
               <Controls position="bottom-right" showInteractive={false} />
+              {find !== undefined && (
+                <Panel position="top-left">
+                  <FindBar
+                    input={findInput}
+                    query={find}
+                    at={hit === undefined ? 0 : hits.indexOf(hit) + 1}
+                    count={hits.length}
+                    onChange={setFind}
+                    onStep={stepFind}
+                    onClose={closeFind}
+                  />
+                </Panel>
+              )}
               <Panel position="bottom-left" className="legend">
                 {(
                   [
@@ -1014,9 +1152,9 @@ function GraphPage() {
                   </button>
                 </Panel>
               )}
-              {graph.reading && (
-                <Panel position="top-center" className="none reading">
-                  Reading dependencies…
+              {graph.reading && !blank && (
+                <Panel position="top-center" className="reading" role="status">
+                  <Spinner /> Reading dependencies. More links can show.
                 </Panel>
               )}
               {toast && (
@@ -1042,6 +1180,21 @@ function GraphPage() {
                 </Panel>
               )}
             </ReactFlow>
+            {blank && (
+              <div className="canvas-loading">
+                {laid === undefined ? (
+                  <Loading title="Drawing the graph…" steps={steps} />
+                ) : (
+                  <Loading
+                    title="Reading dependencies…"
+                    note="No PR links to another PR yet. honk reads go.mod files and PR bodies to find which PRs wait on which. The graph fills in when it ends."
+                    steps={steps}
+                  >
+                    {toggles.scope === "linked" && <button onClick={() => setToggle("scope", "mine")}>Show your PRs while honk reads</button>}
+                  </Loading>
+                )}
+              </div>
+            )}
             {pickFrom && laid && (
               <ConnectPicker
                 key={pickFrom}

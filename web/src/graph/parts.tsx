@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import {
   BaseEdge,
   EdgeLabelRenderer,
@@ -342,6 +342,66 @@ export function ConnectPicker({
         </div>
       )}
       <div className="hint muted">↑ ↓ move · Enter connects · Tab goes to the direction buttons · Esc closes</div>
+    </div>
+  );
+}
+
+// FindBar finds nodes on the canvas by repo, number, title or author. Enter
+// goes to the next match, Shift+Enter to the one before. Esc closes the bar.
+export function FindBar({
+  input,
+  query,
+  at,
+  count,
+  onChange,
+  onStep,
+  onClose,
+}: {
+  input: RefObject<HTMLInputElement | null>;
+  query: string;
+  at: number;
+  count: number;
+  onChange: (query: string) => void;
+  onStep: (step: number) => void;
+  onClose: () => void;
+}) {
+  useEffect(() => input.current?.focus(), [input]);
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    } else if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      onStep(e.shiftKey ? -1 : 1);
+    }
+  };
+
+  return (
+    <div className="find" role="search" onKeyDown={onKeyDown}>
+      <input
+        ref={input}
+        type="text"
+        aria-label="Find a PR or repo"
+        placeholder="Find a PR or repo"
+        autoComplete="off"
+        spellCheck={false}
+        value={query}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      <span className="count muted" role="status">
+        {query.trim() === "" ? "" : count === 0 ? "No matches" : `${at} of ${count}`}
+      </span>
+      <button type="button" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={count === 0} onClick={() => onStep(-1)}>
+        ↑
+      </button>
+      <button type="button" aria-label="Next match" title="Next match (Enter)" disabled={count === 0} onClick={() => onStep(1)}>
+        ↓
+      </button>
+      <button type="button" aria-label="Close" title="Close (Esc)" onClick={onClose}>
+        ×
+      </button>
     </div>
   );
 }

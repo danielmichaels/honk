@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout } from "./layout.ts";
-import { applyEdit, autoEdges, liveParts, connectTargets, hasManual, cycleEdges, edgeOf, matchTargets, nodeKind, tabOrder, parseToggles, undoEdits, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pinsOf, repoDepsApplies, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles, type View, type ViewEdge } from "./model.ts";
+import { applyEdit, autoEdges, liveParts, connectTargets, hasManual, cycleEdges, edgeOf, findNodes, matchTargets, nodeKind, tabOrder, parseToggles, undoEdits, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pinsOf, repoDepsApplies, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles, type View, type ViewEdge } from "./model.ts";
 import type { Graph, PRNode } from "./types.ts";
 
 const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
@@ -1168,6 +1168,27 @@ test("matchTargets matches each word and puts an exact number first", () => {
   assert.deepEqual(matchTargets(ts, "12").map((x) => x.id), ["o/a#12", "o/b#12", "o/a#112"]);
   assert.deepEqual(matchTargets(ts, "o/b #12").map((x) => x.id), ["o/b#12"]);
   assert.deepEqual(matchTargets(ts, "nothing"), []);
+});
+
+test("findNodes matches each word, and gives a hidden PR as its folded stack", () => {
+  const v: View = {
+    repos: [{ id: "o/a", name: "o/a" }],
+    prs: [
+      { ...pr("o/a", 1, "mine"), title: "Fix the cache", author: "ann" },
+      { ...pr("o/a", 2, "mine"), title: "Add a flag" },
+      { ...pr("o/a", 3, "mine"), title: "Cache flag" },
+    ],
+    stacks: [{ id: "o/a#stack-2", repo: "o/a", number: 2, size: 2, members: ["o/a#2", "o/a#3"], folded: true, head: "1 of 2" }],
+    edges: [],
+    extra: [],
+  };
+  const ids = ["o/a", "o/a#1", "o/a#stack-2", "o/a#2"];
+  assert.deepEqual(findNodes(v, ids, " "), []);
+  assert.deepEqual(findNodes(v, ids, "CACHE"), ["o/a#1", "o/a#stack-2"]);
+  assert.deepEqual(findNodes(v, ids, "flag add"), ["o/a#2"]);
+  assert.deepEqual(findNodes(v, ids, "ann"), ["o/a#1"]);
+  assert.deepEqual(findNodes(v, ids, "#3"), ["o/a#stack-2"]);
+  assert.deepEqual(findNodes(v, ids, "o/a"), ids);
 });
 
 test("tabOrder visits each node before its children, top to bottom, then left to right", () => {
