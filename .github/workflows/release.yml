@@ -24,8 +24,7 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: task test
-      - run: task app VERSION=${GITHUB_REF_NAME#v}
-      - run: ditto -c -k --keepParent honk.app honk.zip
-      - run: gh release create "$GITHUB_REF_NAME" honk.zip --verify-tag --generate-notes
+      - run: task dmg VERSION=${GITHUB_REF_NAME#v}
+      - run: gh release create "$GITHUB_REF_NAME" honk.dmg --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

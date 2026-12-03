@@ -89,6 +89,16 @@ tasks:
         EOF
       - codesign --force --sign - {{.APP}}
 
+  # A disk image with honk.app and a link to /Applications, so users drag to install.
+  dmg:
+    deps: [app]
+    cmds:
+      - rm -rf honk.dmg dmg && mkdir dmg
+      - cp -R {{.APP}} dmg/
+      - ln -s /Applications dmg/Applications
+      - hdiutil create -volname honk -srcfolder dmg -format UDZO -ov honk.dmg
+      - rm -rf dmg
+
   install:
     deps: [app]
     cmds:
@@ -132,4 +142,4 @@ tasks:
 
   clean:
     cmds:
-      - rm -rf honk {{.APP}} honk.icns honk.iconset web/dist web/node_modules
+      - rm -rf honk {{.APP}} honk.dmg honk.icns honk.iconset web/dist web/node_modules
