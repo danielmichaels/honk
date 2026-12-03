@@ -90,14 +90,15 @@ tasks:
       - codesign --force --sign - {{.APP}}
 
   # A disk image with honk.app and a link to /Applications, so users drag to install.
+  # tools/dmg-background.swift draws its window at 1x and 2x, for Retina screens.
   dmg:
     deps: [app]
     cmds:
-      - rm -rf honk.dmg dmg && mkdir dmg
-      - cp -R {{.APP}} dmg/
-      - ln -s /Applications dmg/Applications
-      - hdiutil create -volname honk -srcfolder dmg -format UDZO -ov honk.dmg
-      - rm -rf dmg
+      - swift tools/dmg-background.swift dmg-bg.png 1
+      - swift tools/dmg-background.swift dmg-bg@2x.png 2
+      - tiffutil -cathidpicheck dmg-bg.png dmg-bg@2x.png -out dmg-background.tiff
+      - uvx dmgbuild -s tools/dmg.py honk honk.dmg
+      - rm dmg-bg.png dmg-bg@2x.png dmg-background.tiff
 
   install:
     deps: [app]

@@ -23,6 +23,7 @@ jobs:
       - uses: arduino/setup-task@v2
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: astral-sh/setup-uv@v6
       - run: task test
       - run: task dmg VERSION=${GITHUB_REF_NAME#v}
       - run: gh release create "$GITHUB_REF_NAME" honk.dmg --verify-tag --generate-notes
