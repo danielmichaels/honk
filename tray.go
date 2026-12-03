@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -154,6 +155,7 @@ func (t *tray) prList(ctx context.Context, includeIdle, refresh bool) (PRList, e
 	}
 	t.mu.Lock()
 	snap, err := t.snap, t.pollErr
+	seen := maps.Clone(t.state.Seen)
 	t.mu.Unlock()
 	if err != nil {
 		return PRList{}, err
@@ -161,7 +163,7 @@ func (t *tray) prList(ctx context.Context, includeIdle, refresh bool) (PRList, e
 	if snap == nil {
 		return PRList{}, fmt.Errorf("honk did not poll GitHub yet")
 	}
-	return buildPRList(snap, time.Now(), t.settingsNow().Options(), includeIdle), nil
+	return buildPRList(snap, time.Now(), t.settingsNow().Options(), includeIdle, seen), nil
 }
 
 // graphInput is what the graph page shows: the last snapshot and the
@@ -233,6 +235,7 @@ func (t *tray) poll(ctx context.Context, c *Client) error {
 		t.seenOrgs[o] = true
 	}
 	fresh := t.state.Update(actions, now)
+	SetWaits(actions, t.state.Seen)
 	if t.state.LastAlert.IsZero() {
 		t.state.LastAlert = now // the first run after an upgrade does not remind at once
 	}
@@ -245,7 +248,7 @@ func (t *tray) poll(ctx context.Context, c *Client) error {
 	t.save()
 
 	slog.Info("poll", "user", snap.Me, "actions", len(actions), "new", len(fresh), "remind", remind, "rate_left", snap.RateRemaining)
-	t.render(actions)
+	t.render(actions, now)
 	t.renderOrgs()
 	t.status.SetTitle(fmt.Sprintf("@%s · checked %s", snap.Me, now.Format("15:04")))
 	go t.readDeps(githubDeps{c}, snap)
@@ -356,7 +359,7 @@ func (t *tray) save() {
 
 type line struct{ title, url string }
 
-func (t *tray) render(actions []Action) {
+func (t *tray) render(actions []Action, now time.Time) {
 	var in, out []Action
 	for _, a := range actions {
 		if a.Incoming {
@@ -381,7 +384,7 @@ func (t *tray) render(actions []Action) {
 				indent = stackIndent
 			}
 			lines = append(lines, line{
-				title: fmt.Sprintf("%s%s %s · %s#%d%s  %s", indent, kindIcon[a.Kind], a.Kind, shortRepo(a.Repo), a.Number, stackTag(a.Stack), clip(a.Title, 50)),
+				title: fmt.Sprintf("%s%s %s · %s#%d%s  %s%s", indent, kindIcon[a.Kind], a.Kind, shortRepo(a.Repo), a.Number, stackTag(a.Stack), clip(a.Title, 50), marks(a, now)),
 				url:   a.URL,
 			})
 		}
@@ -421,6 +424,19 @@ func (t *tray) render(actions []Action) {
 	default:
 		systray.SetTitle("🪿")
 	}
+}
+
+// marks gives the signs at the end of a menu row: ✅ when the PR is
+// approved, and a turtle with the days when it is slow.
+func marks(a Action, now time.Time) string {
+	m := ""
+	if a.Approved && a.Kind != KindMerge {
+		m += " ✅"
+	}
+	if a.Slow(now) {
+		m += fmt.Sprintf(" 🐢%dd", int(a.Age(now).Hours()/24))
+	}
+	return m
 }
 
 // stackIndent moves the PRs of a stack to the right of their stack header.

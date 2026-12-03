@@ -70,6 +70,7 @@ func TestDecide(t *testing.T) {
 	got := kinds(Decide(s, now, Options{StaleAfter: 60 * 24 * time.Hour}))
 	want := map[string]Kind{
 		"direct":                   KindReview,
+		"stale":                    KindReview, // a request to you never goes idle
 		"team":                     KindTeamReview,
 		"pushed-after-changes":     KindReReview,
 		"mention":                  KindMention,
@@ -149,5 +150,60 @@ func TestStacksGroupInOrder(t *testing.T) {
 	want := []string{"theirs", "bottom", "top", "other-repo", "alone"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestIdleSkipsOnlyOthers(t *testing.T) {
+	old := now.Add(-100 * 24 * time.Hour)
+	s := &Snapshot{
+		Me:             "joe",
+		ReviewRequests: []PR{pr("team", func(p *PR) { p.UpdatedAt = old; p.RequestedTeams = []string{"nex"} })},
+		Reviewed: []PR{pr("re-review", func(p *PR) {
+			p.UpdatedAt = old
+			p.Reviews = []Review{{Author: "joe", State: "CHANGES_REQUESTED", CommitOID: "old"}}
+		})},
+		Mine: []PR{pr("mine", func(p *PR) { p.UpdatedAt = old; p.CI = "FAILURE" })},
+	}
+	got := kinds(Decide(s, now, Options{StaleAfter: 60 * 24 * time.Hour}))
+	if len(got) != 1 || got["re-review"] != KindReReview {
+		t.Errorf("got %v, want only the re-review", got)
+	}
+}
+
+func TestSlow(t *testing.T) {
+	day := 24 * time.Hour
+	cases := []struct {
+		name string
+		a    Action
+		slow bool
+	}{
+		{"waited 3 days", Action{Incoming: true, WaitSince: now.Add(-3 * day), CreatedAt: now}, true},
+		{"waited 2 days on an old PR", Action{Incoming: true, WaitSince: now.Add(-2 * day), CreatedAt: now.Add(-30 * day)}, false},
+		{"wait not known", Action{Incoming: true}, false},
+		{"yours, open 7 days", Action{CreatedAt: now.Add(-7 * day)}, true},
+		{"yours, open 6 days", Action{CreatedAt: now.Add(-6 * day), WaitSince: now.Add(-30 * day)}, false},
+	}
+	for _, c := range cases {
+		if got := c.a.Slow(now); got != c.slow {
+			t.Errorf("%s: slow = %v, want %v", c.name, got, c.slow)
+		}
+	}
+}
+
+func TestMarks(t *testing.T) {
+	day := 24 * time.Hour
+	cases := []struct {
+		a    Action
+		want string
+	}{
+		{Action{Kind: KindFixConflict, Approved: true, CreatedAt: now}, " ✅"},
+		{Action{Kind: KindMerge, Approved: true, CreatedAt: now}, ""},
+		{Action{Kind: KindReview, Incoming: true, WaitSince: now.Add(-4*day - time.Hour)}, " 🐢4d"},
+		{Action{Kind: KindFixTests, Approved: true, CreatedAt: now.Add(-9 * day)}, " ✅ 🐢9d"},
+	}
+	for _, c := range cases {
+		if got := marks(c.a, now); got != c.want {
+			t.Errorf("%s: marks = %q, want %q", c.a.Kind, got, c.want)
+		}
 	}
 }
