@@ -166,12 +166,14 @@ export function DepEdgeView(p: EdgeProps<DepEdge>) {
   const note = e ? noteOf(e, extra) : "";
   const cycle = !!p.data?.cycle;
   // The tooltip of the edge and its label: the cycle, the sentence of a body
-  // edge, the PRs of a pile with their titles, or the pins of a box edge.
+  // edge, the PRs of a pile with their titles, or the pins of a box edge. The
+  // tip of an arrow with parts holds each part's reason.
+  const one = !e?.parts;
   const tip = [
     cycle && "cycle: merge order is unclear",
-    e?.quote && `“${e.quote}”`,
+    one && e?.quote && `“${e.quote}”`,
     e?.tip,
-    e?.members && pinsOf(e, extra),
+    one && e?.members && pinsOf(e, extra),
   ]
     .filter(Boolean)
     .join("\n");

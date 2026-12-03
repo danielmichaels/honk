@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout } from "./layout.ts";
-import { applyEdit, autoEdges, connectTargets, hasManual, cycleEdges, edgeOf, matchTargets, nodeKind, tabOrder, parseToggles, undoEdits, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pinsOf, repoDepsApplies, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles, type View, type ViewEdge } from "./model.ts";
+import { applyEdit, autoEdges, liveParts, connectTargets, hasManual, cycleEdges, edgeOf, matchTargets, nodeKind, tabOrder, parseToggles, undoEdits, defaultToggles, elkGraph, filterGraph, fitRoute, HEADER, inPort, noteOf, bendEnd, layoutKey, outPort, PAD, pinsOf, repoDepsApplies, pileMoves, pruneFanned, refit, removeEdits, roundPath, routesOf, unhideEdits, type Laid, type PileStart, type Placed, type Rect, type Toggles, type View, type ViewEdge } from "./model.ts";
 import type { Graph, PRNode } from "./types.ts";
 
 const pr = (repo: string, n: number, scope: PRNode["scope"]): PRNode => ({
@@ -286,12 +286,15 @@ test("repo edges to PRs in one box make one edge, and hide as one", () => {
     { from: "sio/podman", to: "ce/nex#226", kind: "repo" },
   ]);
 
-  // A hidden member leaves the edge, and shows on its own edge with Show hidden.
+  // A hidden member leaves the edge. With Show hidden it is a hidden part
+  // of the same arrow.
   g.edits.hidden = [{ from: "sio/podman", to: "ce/nex#226", kind: "repo" }];
   const after = filterGraph(g, t({ scope: "mine", showHidden: true }));
   const split = after.edges.filter((e) => e.from === "sio/podman");
+  assert.equal(split.length, 1);
+  assert.deepEqual([split[0].id, split[0].hidden, split[0].members?.map((m) => m.pr)], ["repo:sio/podman->ce/nex", false, ["ce/nex#227"]]);
   assert.deepEqual(
-    split.map((e) => [e.id, e.hidden, e.members?.map((m) => m.pr)]),
+    split[0].parts?.map((e) => [e.id, e.hidden, e.members?.map((m) => m.pr)]),
     [
       ["repo:sio/podman->ce/nex", false, ["ce/nex#227"]],
       ["repo:sio/podman->ce/nex:hidden", true, ["ce/nex#226"]],
@@ -569,14 +572,18 @@ test("an edge to a folded stack ends on the stack, with a label that names its P
 
 test("an edge to a fanned stack goes back to its card, and stack edges join the cards", () => {
   const v = filterGraph(stackFixture(), defaultToggles, fanOut);
+  // #101's body waits on #102, the card under it: the body edge and the
+  // stack edge make one arrow, in the style of the body edge.
   assert.deepEqual(ids(v), [
     "body:o/app#102->o/app#101",
     "exact:o/lib#5->o/app#101",
     "exact:o/lib#5->o/app#103",
     "manual:o/app#103->o/other#7",
     "stack:o/app#101->o/app#103",
-    "stack:o/app#102->o/app#101",
   ]);
+  const body = v.edges.find((e) => e.kind === "body")!;
+  assert.deepEqual(body.parts?.map((p) => p.id), ["body:o/app#102->o/app#101", "stack:o/app#102->o/app#101"]);
+  assert.deepEqual(removeEdits(body), [{ op: "hide_edge", from: "o/app#102", to: "o/app#101", kind: "body" }]);
   assert.ok(v.edges.every((e) => !e.under && !e.note));
   // ELK sees the stack as one node, so the edges inside it do not go to ELK.
   assert.deepEqual(elkGraph(v).edges?.map((e) => e.id).sort(), [
@@ -1071,7 +1078,6 @@ test("cycleEdges marks the edges on a cycle, and no edge of a chain", () => {
     "body:o/app#102->o/app#101",
     "manual:o/app#103->o/app#102",
     "stack:o/app#101->o/app#103",
-    "stack:o/app#102->o/app#101",
   ]);
   // A folded pile drops the edges inside it, so no drawn edge is on the cycle.
   assert.deepEqual([...cycleEdges(filterGraph(g, defaultToggles))], []);
@@ -1185,4 +1191,167 @@ test("hasManual finds a manual edge in either case, in its own direction only", 
   assert.ok(hasManual(manual, "O/A#1", "o/B#2"));
   assert.ok(!hasManual(manual, "o/b#2", "o/a#1"));
   assert.ok(!hasManual([], "o/a#1", "o/b#2"));
+});
+
+// sio/pc#21 and #23 are a stack, and ce/cp#5098 waits on it: its submodule
+// pins #21's head, and its body says that it waits on #21.
+function pileFixture(): Graph {
+  const sid = "sio/pc#stack-1";
+  const at = (n: number, position: number): PRNode => ({ ...pr("sio/pc", n, "mine"), stack: { id: sid, position, size: 2 } });
+  const dep = { module: "go/plugin-sdk", version: "eeaafdba9cba" };
+  return {
+    me: "me",
+    repos: ["ce/cp", "sio/pc"].map((id) => ({ id, name: id })),
+    stacks: [{ id: sid, repo: "sio/pc", number: 1, size: 2 }],
+    prs: [pr("ce/cp", 5098, "mine"), at(21, 1), at(23, 2)],
+    edges: [
+      { from: "sio/pc", to: "ce/cp#5098", kind: "repo", ...dep, bumped: true },
+      { from: "sio/pc#21", to: "ce/cp#5098", kind: "exact", ...dep, bumped: true },
+      { from: "sio/pc#21", to: "ce/cp#5098", kind: "body", module: "", version: "", waits: true, quote: "Waits on #21" },
+    ],
+    edits: { manual: [], hidden: [], places: {} },
+  };
+}
+const PILE = "sio/pc#stack-1";
+const CP = "ce/cp#5098";
+
+test("three kinds of edges from a folded pile to one PR make one arrow in the exact style", () => {
+  const v = filterGraph(pileFixture(), defaultToggles);
+  const arrows = v.edges.filter((e) => e.from === PILE && e.to === CP);
+  assert.equal(arrows.length, 1);
+  const a = arrows[0];
+  assert.equal(a.kind, "exact");
+  assert.equal(a.id, `exact:${PILE}->${CP}`);
+  assert.equal(noteOf(a), "#21");
+  assert.deepEqual(a.parts?.map((p) => [p.kind, p.waits]), [["exact", undefined], ["body", true]]);
+  assert.deepEqual(a.tip?.split("\n"), ["exact: #5098 pins #21's head", "waits: #5098's body says it waits on #21: “Waits on #21”", "#21 PR 21"]);
+  assert.deepEqual(elkGraph(v).edges?.map((e) => [e.id, e.labels?.[0].text]), [[a.id, "#21"]]);
+
+  // A mention from #23 as well is a third kind in the same arrow.
+  const g = pileFixture();
+  g.edges.push({ from: "sio/pc#23", to: CP, kind: "body", module: "", version: "", waits: false, quote: "See #23" });
+  g.edges.push({ from: "sio/pc#23", to: CP, kind: "likely", module: "go/plugin-sdk", version: "eeaafdba9cba", bumped: true });
+  const three = filterGraph(g, { ...defaultToggles, mentions: true }).edges;
+  assert.deepEqual(three.map((e) => [e.id, e.parts?.map((p) => p.kind), noteOf(e)]), [[a.id, ["exact", "body"], "#21, #23"]]);
+
+  // Without the exact edge, the body edge that waits is the strongest.
+  g.edges = g.edges.filter((e) => e.kind !== "exact");
+  const w = filterGraph(g, defaultToggles).edges;
+  assert.deepEqual(w.map((e) => [e.id, e.waits, noteOf(e)]), [[`body:${PILE}->${CP}`, true, "#21, #23"]]);
+});
+
+const likely23 = { from: "sio/pc#23", to: CP, kind: "likely", module: "go/plugin-sdk", version: "eeaafdba9cba", bumped: true } as const;
+
+test("an exact edge that shows drops the likely edge from another PR of its repo to the same PR", () => {
+  const g = pileFixture();
+  g.edges = g.edges.filter((e) => e.kind !== "body");
+  g.edges.push(likely23);
+  const v = filterGraph(g, defaultToggles);
+  assert.deepEqual(v.edges.map((e) => [e.id, e.kind, noteOf(e), !!e.parts]), [[`exact:${PILE}->${CP}`, "exact", "#21", false]]);
+  const f = filterGraph(g, defaultToggles, new Set([PILE]));
+  assert.deepEqual(ids(f).filter((id) => !id.startsWith("stack:")), ["exact:sio/pc#21->ce/cp#5098"]);
+
+  // A hidden exact edge does not drop it, and with Show hidden the two make one live arrow.
+  g.edits.hidden = [{ from: "sio/pc#21", to: CP, kind: "exact" }];
+  assert.deepEqual(filterGraph(g, defaultToggles).edges.map((e) => [e.id, noteOf(e)]), [[`likely:${PILE}->${CP}`, "#23"]]);
+  const on = filterGraph(g, { ...defaultToggles, showHidden: true }).edges;
+  assert.deepEqual(on.map((e) => [e.id, e.hidden, e.parts?.map((p) => [p.kind, p.hidden])]), [[`likely:${PILE}->${CP}`, false, [["likely", false], ["exact", true]]]]);
+  assert.ok(on[0].tip?.includes("likely: #23 is your open PR in the repo that #5098 pins"));
+});
+
+test("an exact edge from an idle PR does not drop the likely edge while Show idle is off", () => {
+  const g = pileFixture();
+  g.edges = g.edges.filter((e) => e.kind !== "body");
+  g.edges.push(likely23);
+  g.prs.find((p) => p.id === "sio/pc#21")!.idle = true;
+  assert.deepEqual(ids(filterGraph(g, defaultToggles)), [`likely:${PILE}->${CP}`]);
+  assert.deepEqual(ids(filterGraph(g, { ...defaultToggles, showIdle: true })), [`exact:${PILE}->${CP}`]);
+});
+
+test("Hide does not show on a hidden edge: its parts are not live", () => {
+  const g = pileFixture();
+  g.edges = g.edges.filter((e) => e.kind !== "body");
+  g.edits.hidden = [{ from: "sio/pc#21", to: CP, kind: "exact" }];
+  const [e] = filterGraph(g, { ...defaultToggles, showHidden: true }).edges;
+  assert.equal(e.hidden, true);
+  assert.deepEqual(liveParts(e), []);
+  assert.deepEqual(removeEdits(e), []);
+  assert.deepEqual(unhideEdits(e), [{ op: "unhide_edge", from: "sio/pc#21", to: CP, kind: "exact" }]);
+});
+
+test("a fan of a pile with one arrow gives each new arrow the port of the arrow it came from", async () => {
+  const g = pileFixture();
+  g.edges.push({ from: "sio/pc#23", to: CP, kind: "body", module: "", version: "", waits: true, quote: "Waits on #23" });
+  const view = filterGraph(g, defaultToggles);
+  const folded: Placed = { view, ...(await layout(view, {})), places: {} };
+  const fanned = refit(folded, filterGraph(g, defaultToggles, new Set([PILE])), {});
+  const was = folded.nodes.find((n) => n.id === CP)!.ports![inPort(`exact:${PILE}->${CP}`)];
+  const now = fanned.nodes.find((n) => n.id === CP)!.ports!;
+  for (const id of ["exact:sio/pc#21->ce/cp#5098", "body:sio/pc#23->ce/cp#5098"]) {
+    assert.equal(now[inPort(id)], was, id);
+    assert.ok(fanned.routes[id], `${id} keeps a route`);
+  }
+});
+
+test("a remove of an arrow hides or deletes each of its parts, and its undo brings them all back", () => {
+  const g = pileFixture();
+  g.edits.manual.push({ from: "sio/pc#21", to: CP });
+  const v = filterGraph(g, defaultToggles);
+  const a = v.edges.find((e) => e.to === CP)!;
+  assert.equal(a.kind, "manual");
+  assert.equal(a.parts?.length, 3);
+  const es = removeEdits(a);
+  assert.deepEqual(es, [
+    { op: "delete_edge", from: "sio/pc#21", to: CP },
+    { op: "hide_edge", from: "sio/pc#21", to: CP, kind: "exact" },
+    { op: "hide_edge", from: "sio/pc#21", to: CP, kind: "body" },
+  ]);
+  const removed = es.reduce(applyEdit, g.edits);
+  assert.deepEqual(filterGraph({ ...g, edits: removed }, defaultToggles).edges, []);
+  const back = undoEdits(es).reduce(applyEdit, removed);
+  assert.deepEqual(back.manual, g.edits.manual);
+  assert.deepEqual(back.hidden, []);
+  assert.deepEqual(filterGraph({ ...g, edits: back }, defaultToggles).edges.map((e) => e.parts?.map((p) => p.id)), [a.parts!.map((p) => p.id)]);
+});
+
+test("a hidden and a live edge between two nodes make one live arrow, and only hidden edges make a hidden one", () => {
+  const g = pileFixture();
+  g.edits.hidden = [{ from: "sio/pc#21", to: CP, kind: "body" }];
+  const off = filterGraph(g, defaultToggles);
+  assert.deepEqual(off.edges.map((e) => [e.id, e.hidden, !!e.parts]), [[`exact:${PILE}->${CP}`, false, false]]);
+
+  const on = filterGraph(g, { ...defaultToggles, showHidden: true });
+  assert.equal(on.edges.length, 1);
+  const a = on.edges[0];
+  assert.deepEqual([a.id, a.kind, a.hidden, noteOf(a)], [`exact:${PILE}->${CP}`, "exact", false, "#21"]);
+  assert.ok(a.tip?.includes("waits: #5098's body says it waits on #21 (hidden): “Waits on #21”"));
+  // Hide takes the live part, and Unhide the hidden one.
+  assert.deepEqual(removeEdits(a), [{ op: "hide_edge", from: "sio/pc#21", to: CP, kind: "exact" }]);
+  assert.deepEqual(unhideEdits(a), [{ op: "unhide_edge", from: "sio/pc#21", to: CP, kind: "body" }]);
+  // Show hidden does not change what ELK lays out.
+  assert.deepEqual(elkGraph(on).edges, elkGraph(off).edges);
+
+  g.edits.hidden.push({ from: "sio/pc#21", to: CP, kind: "exact" });
+  const all = filterGraph(g, { ...defaultToggles, showHidden: true });
+  assert.deepEqual(all.edges.map((e) => [e.id, e.hidden, e.parts?.length]), [[`exact:${PILE}->${CP}:hidden`, true, 2]]);
+  assert.deepEqual(unhideEdits(all.edges[0]).length, 2);
+  assert.deepEqual(removeEdits(all.edges[0]), []);
+});
+
+test("an arrow counts for cycles only through its live parts that are not mentions", () => {
+  const e = (from: string, to: string, kind: ViewEdge["kind"], more: Partial<ViewEdge> = {}): ViewEdge => ({ id: `${kind}:${from}->${to}`, from, to, kind, hidden: false, ...more });
+  const view = (edges: ViewEdge[]): View => ({ repos: [], prs: [], edges, stacks: [], extra: [] });
+  const waits = e("b", "a", "body", { waits: true });
+  const mention = e("a", "b", "body", { waits: false });
+  const likely = e("a", "b", "likely", { hidden: true });
+  assert.deepEqual([...cycleEdges(view([waits, { ...mention, parts: [mention, likely] }]))], []);
+  const live = { ...likely, hidden: false };
+  assert.deepEqual([...cycleEdges(view([waits, { ...live, parts: [live, mention] }]))].sort(), ["body:b->a", "likely:a->b"]);
+});
+
+test("two edges in opposite directions between two nodes stay two arrows", () => {
+  const g = pileFixture();
+  g.edits.manual.push({ from: CP, to: "sio/pc#23" });
+  const v = filterGraph(g, defaultToggles);
+  assert.deepEqual(ids(v), [`exact:${PILE}->${CP}`, `manual:${CP}->${PILE}`]);
 });

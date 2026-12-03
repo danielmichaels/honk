@@ -33,7 +33,9 @@ import {
   edgeOf,
   hasManual,
   filterGraph,
+  hiddenParts,
   inPort,
+  liveParts,
   layoutKey,
   nodeKind,
   outPort,
@@ -181,6 +183,41 @@ async function sendEdit(e: GraphEdit): Promise<Edits> {
   });
   if (!res.ok) throw new Error(await res.text());
   return res.json();
+}
+
+// EdgeDetails gives the details of one edge in the edge panel. A part of an
+// arrow names its kind first.
+function EdgeDetails({ edge: e, part }: { edge: ViewEdge; part?: boolean }) {
+  return (
+    <>
+      {part && (
+        <div>
+          {kindNames[e.kind]}
+          {e.kind === "body" && (e.waits ? ", waits" : ", mention")}
+          {e.hidden && " (hidden)"}
+        </div>
+      )}
+      {e.quote && <blockquote className="quote">{e.quote}</blockquote>}
+      {e.under?.map((u) => (
+        <div key={u.id} className="muted">
+          {u.from} → {u.to}
+        </div>
+      ))}
+      {e.members
+        ? e.members.map((m) => (
+            <div key={m.pr} className="muted">
+              {m.pr}: {m.module} {m.version}
+              {m.bumped && " (bumped)"}
+            </div>
+          ))
+        : e.module && (
+            <div className="muted">
+              {e.module} {e.version}
+              {e.bumped && " (bumped)"}
+            </div>
+          )}
+    </>
+  );
 }
 
 export default function GraphApp() {
@@ -532,9 +569,10 @@ function GraphPage() {
     for (const s of laid.view.stacks) if (s.folded && s.members[0] === focus) ends.add(s.id);
     const nodes = new Set(ends);
     for (const e of laid.view.edges) {
-      if (!(ends.has(e.from) || ends.has(e.to) || e.members?.some((m) => ends.has(m.pr)))) continue;
+      const members = (e.parts ?? [e]).flatMap((p) => p.members ?? []).map((m) => m.pr);
+      if (!(ends.has(e.from) || ends.has(e.to) || members.some((id) => ends.has(id)))) continue;
       lit.add(e.id);
-      [e.from, e.to, ...(e.members ?? []).map((m) => m.pr)].forEach((id) => nodes.add(id));
+      [e.from, e.to, ...members].forEach((id) => nodes.add(id));
     }
     return { ends, lit, nodes };
   }, [laid, focus]);
@@ -593,7 +631,8 @@ function GraphPage() {
           target: e.to,
           ...(ports.get(e.from)?.[outPort(e.id)] !== undefined ? { sourceHandle: outPort(e.id) } : {}),
           ...(ports.get(e.to)?.[inPort(e.id)] !== undefined ? { targetHandle: inPort(e.id) } : {}),
-          ...(e.kind === "stack" ? { sourceHandle: "stack-out", targetHandle: "stack-in" } : {}),
+          // An arrow with a stack part runs where the stack edge runs.
+          ...((e.parts ?? [e]).some((p) => p.kind === "stack") ? { sourceHandle: "stack-out", targetHandle: "stack-in" } : {}),
           type: "dep",
           className: cls,
           selected: selected.has(e.id),
@@ -619,10 +658,20 @@ function GraphPage() {
       if (es.length === 0) return;
       const { ok, done } = await edit(...es);
       if (done.length === 0) return;
-      const manual = list.every((e) => e.kind === "manual");
-      const what = list.length === 1 ? "Edge" : `${list.length} edges`;
+      // The toast counts each part of an arrow. A stack part stays.
+      const parts = list.flatMap(liveParts).filter((p) => p.kind !== "stack");
+      const manual = parts.filter((p) => p.kind === "manual").length;
+      const auto = parts.length - manual;
+      const what =
+        parts.length === 1
+          ? `Edge ${manual ? "removed" : "hidden"}`
+          : manual === 0
+            ? `${auto} edges hidden`
+            : auto === 0
+              ? `${manual} edges removed`
+              : `${manual} ${manual === 1 ? "edge" : "edges"} removed, ${auto} hidden`;
       // A remove that partly failed can undo the part that landed. The error shows above.
-      const text = ok ? `${what} ${manual ? "removed" : "hidden"}` : `${done.length} of ${es.length} changes saved`;
+      const text = ok ? what : `${done.length} of ${es.length} changes saved`;
       setToast({ text, undo: undoEdits(done) });
     },
     [edit],
@@ -920,39 +969,38 @@ function GraphPage() {
               </Panel>
               {selectedEdge && (
                 <Panel position="top-right" className="edge-info">
-                  <div>
-                    {kindNames[selectedEdge.kind]} edge{selectedEdge.kind === "body" && !selectedEdge.waits && ", mention"}:{" "}
-                    {selectedEdge.from} → {selectedEdge.to}
+                  {selectedEdge.parts ? (
+                    <>
+                      <div>
+                        {selectedEdge.parts.length} edges: {selectedEdge.from} → {selectedEdge.to}
+                      </div>
+                      {cycles.has(selectedEdge.id) && <div className="cycle-note">This edge closes a cycle: merge order is unclear.</div>}
+                      {selectedEdge.parts.map((p) => (
+                        <div key={p.id} className={`part${p.hidden ? " hidden-part" : ""}`}>
+                          <EdgeDetails edge={p} part />
+                        </div>
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      <div>
+                        {kindNames[selectedEdge.kind]} edge{selectedEdge.kind === "body" && !selectedEdge.waits && ", mention"}:{" "}
+                        {selectedEdge.from} → {selectedEdge.to}
+                      </div>
+                      {cycles.has(selectedEdge.id) && <div className="cycle-note">This edge closes a cycle: merge order is unclear.</div>}
+                      <EdgeDetails edge={selectedEdge} />
+                    </>
+                  )}
+                  <div className="edge-buttons">
+                    {liveParts(selectedEdge).some((p) => p.kind !== "stack") && (
+                      <button onClick={() => removeEdge(selectedEdge)}>
+                        {liveParts(selectedEdge).every((p) => p.kind === "manual" || p.kind === "stack") ? "Delete" : "Hide"}
+                      </button>
+                    )}
+                    {hiddenParts(selectedEdge).length > 0 && (
+                      <button onClick={() => unhide(selectedEdge)}>{selectedEdge.hidden ? "Unhide" : "Unhide hidden"}</button>
+                    )}
                   </div>
-                  {cycles.has(selectedEdge.id) && <div className="cycle-note">This edge closes a cycle: merge order is unclear.</div>}
-                  {selectedEdge.quote && <blockquote className="quote">{selectedEdge.quote}</blockquote>}
-                  {selectedEdge.under?.map((u) => (
-                    <div key={u.id} className="muted">
-                      {u.from} → {u.to}
-                    </div>
-                  ))}
-                  {selectedEdge.members ? (
-                    selectedEdge.members.map((m) => (
-                      <div key={m.pr} className="muted">
-                        {m.pr}: {m.module} {m.version}
-                        {m.bumped && " (bumped)"}
-                      </div>
-                    ))
-                  ) : (
-                    selectedEdge.module && (
-                      <div className="muted">
-                        {selectedEdge.module} {selectedEdge.version}
-                        {selectedEdge.bumped && " (bumped)"}
-                      </div>
-                    )
-                  )}
-                  {selectedEdge.kind === "stack" ? null : selectedEdge.hidden ? (
-                    <button onClick={() => unhide(selectedEdge)}>Unhide</button>
-                  ) : (
-                    <button onClick={() => removeEdge(selectedEdge)}>
-                      {selectedEdge.kind === "manual" ? "Delete" : "Hide"}
-                    </button>
-                  )}
                 </Panel>
               )}
               {connectFrom && (

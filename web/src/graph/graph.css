@@ -595,6 +595,23 @@ button.link {
   color: var(--cycle);
 }
 
+.edge-info .part {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.edge-info .hidden-part {
+  opacity: 0.6;
+}
+
+.edge-info .edge-buttons {
+  display: flex;
+  gap: 6px;
+}
+
 .toast {
   padding: 6px 12px;
   border: 1px solid var(--line);

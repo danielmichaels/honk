@@ -49,6 +49,9 @@ export type ViewEdge = {
   note?: string;
   // tip names the PRs of the note with their titles, one on each line.
   tip?: string;
+  // parts holds the edges between the same two ends, as one arrow. The
+  // arrow takes the ID and the style of its strongest live part.
+  parts?: ViewEdge[];
 };
 
 // StackView is one stack on the canvas. Members holds the PRs that show, in
@@ -84,6 +87,7 @@ export function edgeID(kind: string, from: string, to: string): string {
 // autoEdges gives the auto edges that e stands for, as hide_edge names them.
 // A repo edge stands for one repo edge per member.
 export function autoEdges(e: ViewEdge): { from: string; to: string; kind: EdgeKind }[] {
+  if (e.parts) return e.parts.flatMap(autoEdges);
   if (e.under) return e.under.flatMap(autoEdges);
   if (e.kind === "manual" || e.kind === "stack") return [];
   if (e.members) return e.members.map((m) => ({ from: e.from, to: m.pr, kind: e.kind as EdgeKind }));
@@ -98,16 +102,27 @@ const mappingKinds: Record<Mapping, EdgeKind[]> = {
   likely: ["repo", "exact", "likely"],
 };
 
+// liveParts and hiddenParts give the parts of an arrow that show and the
+// parts that are hidden. An edge without parts is its own part.
+export const liveParts = (e: ViewEdge): ViewEdge[] => (e.parts ? e.parts.filter((p) => !p.hidden) : e.hidden ? [] : [e]);
+export const hiddenParts = (e: ViewEdge): ViewEdge[] => (e.parts ? e.parts.filter((p) => p.hidden) : e.hidden ? [e] : []);
+
 // removeEdits gives the edits that take e off the canvas: a manual edge is
-// deleted, and an auto edge is hidden. A folded edge does so for each PR edge under it.
+// deleted, and an auto edge is hidden. A folded edge does so for each PR edge
+// under it, and an arrow for each live part. A hidden part stays hidden.
 export function removeEdits(e: ViewEdge): GraphEdit[] {
-  return (e.under ?? [e]).flatMap((x): GraphEdit[] =>
-    x.kind === "manual" ? [{ op: "delete_edge", from: x.from, to: x.to }] : autoEdges(x).map((a) => ({ op: "hide_edge", ...a })),
-  );
+  return liveParts(e)
+    .flatMap((p) => p.under ?? [p])
+    .flatMap((x): GraphEdit[] =>
+      x.kind === "manual" ? [{ op: "delete_edge", from: x.from, to: x.to }] : autoEdges(x).map((a) => ({ op: "hide_edge", ...a })),
+    );
 }
 
+// unhideEdits unhides the hidden parts of e.
 export function unhideEdits(e: ViewEdge): GraphEdit[] {
-  return autoEdges(e).map((a) => ({ op: "unhide_edge", ...a }));
+  return hiddenParts(e)
+    .flatMap(autoEdges)
+    .map((a) => ({ op: "unhide_edge", ...a }));
 }
 
 // undoEdits gives the edits that undo es, in reverse order. A move and a
@@ -187,9 +202,13 @@ export function cycleEdges(v: View): Set<string> {
   const next = new Map<string, Set<string>>();
   const link = (a: string, b: string) => next.set(a, (next.get(a) ?? new Set()).add(b));
   const live = v.edges.filter((e) => !e.hidden);
-  // A mention does not say that a PR waits, so it sets no merge order.
+  // A mention does not say that a PR waits, so it sets no merge order. An
+  // arrow counts through its live parts that are not mentions.
   const pairs = (e: ViewEdge) =>
-    (e.under ?? [e]).filter((u) => !(u.kind === "body" && !u.waits)).map((u) => [u.from, u.to] as const);
+    liveParts(e)
+      .flatMap((p) => p.under ?? [p])
+      .filter((u) => !(u.kind === "body" && !u.waits))
+      .map((u) => [u.from, u.to] as const);
   for (const e of live) for (const [a, b] of pairs(e)) link(a, b);
   for (const s of v.stacks) {
     const col = s.members.filter((m) => !extra.has(m));
@@ -252,6 +271,16 @@ export function filterGraph(g: Graph, t: Toggles, fanned: ReadonlySet<string> = 
     (m) => (prs.has(m.from) && prs.has(m.to)) || (repos.has(m.from) && repos.has(m.to)),
   );
   const hiddenAuto = (e: { kind: EdgeKind; from: string; to: string }) => isHidden(e.kind, e.from, e.to);
+  // An exact edge that shows names the PR that the dependent PR waits on.
+  // Another PR of the same repo is then only a guess, so its likely edge goes.
+  // Scope mine draws an edge only between two of your PRs.
+  const ownEnds = (e: AutoEdge) => t.scope !== "mine" || (prs.get(e.from)?.scope === "mine" && prs.get(e.to)?.scope === "mine");
+  const named = new Set(
+    auto
+      .filter((e) => e.kind === "exact" && !hiddenAuto(e) && prs.has(e.from) && prs.has(e.to) && ownEnds(e))
+      .map((e) => pair(prs.get(e.from)!.repo, e.to)),
+  );
+  auto = auto.filter((e) => !(e.kind === "likely" && prs.has(e.from) && named.has(pair(prs.get(e.from)!.repo, e.to))));
   const prEdges = auto.filter((e) => e.kind !== "repo" && prs.has(e.from) && prs.has(e.to));
   const prLinks = [...prEdges.filter((e) => !hiddenAuto(e)), ...manual.filter((m) => prs.has(m.from))];
   const bumps = (e: AutoEdge) => e.bumped && prs.get(e.to)?.scope === "mine";
@@ -453,7 +482,86 @@ function foldStacks(v: View, g: Graph, fanned: ReadonlySet<string>): View {
   }
 
   const lost = stacks.filter((s) => s.members.every((m) => extra.has(m))).map((s) => s.id);
-  return { ...v, edges, stacks, extra: [...v.extra, ...lost] };
+  const named = (id: string) => num.get(id) ?? id;
+  return { ...v, edges: mergePairs(edges, extra, named), stacks, extra: [...v.extra, ...lost] };
+}
+
+// strength orders the kinds of the parts of an arrow. The arrow takes the
+// style of its strongest part.
+function strength(e: ViewEdge): number {
+  switch (e.kind) {
+    case "manual":
+      return 0;
+    case "exact":
+      return 1;
+    case "body":
+      return e.waits ? 2 : 4;
+    case "likely":
+      return 3;
+    case "repo":
+      return 5;
+    case "stack":
+      return 6;
+  }
+}
+
+// reasons gives one line for each edge in e: its kind and why it is there.
+function reasons(e: ViewEdge, extra: ReadonlySet<string>, named: (id: string) => string): string[] {
+  const end = e.hidden ? " (hidden)" : "";
+  const quote = (u: ViewEdge) => (u.quote ? `: “${u.quote}”` : "");
+  return (e.under ?? [e]).flatMap((u) => {
+    const [a, b] = [named(u.from), named(u.to)];
+    switch (u.kind) {
+      case "manual":
+        return [`yours: you drew ${a} → ${b}${end}`];
+      case "exact":
+        return [`exact: ${b} pins ${a}'s head${end}`];
+      case "likely":
+        return [`likely: ${a} is your open PR in the repo that ${b} pins${end}`];
+      case "body":
+        return [u.waits ? `waits: ${b}'s body says it waits on ${a}${end}${quote(u)}` : `mention: ${b}'s body names ${a}${end}${quote(u)}`];
+      case "repo":
+        return pinsOf(u, extra)
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => `repo: ${l}${end}`);
+      case "stack":
+        return [`stack: ${b} sits on ${a}`];
+    }
+  });
+}
+
+// mergePairs makes one arrow of the edges between the same two ends, in the
+// same direction. The arrow is live when one of its parts is. Its label names
+// each PR of the labels of its live parts once, and its tip gives each part's
+// reason. A pair with one edge keeps that edge as it is.
+function mergePairs(edges: ViewEdge[], extra: ReadonlySet<string>, named: (id: string) => string): ViewEdge[] {
+  const groups = new Map<string, ViewEdge[]>();
+  for (const e of edges) {
+    const k = pair(e.from, e.to);
+    groups.set(k, [...(groups.get(k) ?? []), e]);
+  }
+  const byNumber = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
+  const out: ViewEdge[] = [];
+  for (const e of edges) {
+    const parts = groups.get(pair(e.from, e.to))!;
+    if (parts.length === 1) {
+      out.push(e);
+      continue;
+    }
+    if (parts[0] !== e) continue;
+    const order = [...parts].sort((a, b) => Number(a.hidden) - Number(b.hidden) || strength(a) - strength(b));
+    const top = order[0];
+    const live = order.filter((p) => !p.hidden);
+    const note = [...new Set(live.flatMap((p) => noteOf(p, extra).split(", ")).filter(Boolean))].sort(byNumber).join(", ");
+    const titles = [...new Set(order.flatMap((p) => (p.tip ? p.tip.split("\n") : [])))].sort(byNumber);
+    const tip = [...new Set(order.flatMap((p) => reasons(p, extra, named)))].concat(titles).join("\n");
+    // The parts give the label and the tip, so the arrow does not keep the
+    // under, the note and the tip of its strongest part.
+    const { under: _, note: __, tip: ___, ...rest } = top;
+    out.push({ ...rest, hidden: live.length === 0, parts: order, ...(note ? { note } : {}), tip });
+  }
+  return out;
 }
 
 export const CARD = { w: 260, h: 76 };
@@ -1054,8 +1162,8 @@ export function refit(prev: Placed, next: View, places: Record<string, Place>): 
   const source = new Map<string, string[]>();
   for (const e of next.edges) {
     if (before.has(e.id)) continue;
-    const ids = e.under ? e.under.map((u) => u.id) : prev.view.edges.filter((f) => f.under?.some((u) => u.id === e.id)).map((f) => f.id);
-    source.set(e.id, ids);
+    const mine = new Set(leafIDs(e));
+    source.set(e.id, prev.view.edges.filter((f) => leafIDs(f).some((id) => mine.has(id))).map((f) => f.id));
   }
   for (const e of edges) {
     for (const [end, port] of [
@@ -1103,6 +1211,13 @@ export function refit(prev: Placed, next: View, places: Record<string, Place>): 
     routes[e.id] = { points, ...(r.label ? { label: labelOn(points, r.label) } : {}) };
   }
   return { view: next, nodes: list, routes, places };
+}
+
+// leafIDs gives the IDs of the edges that e stands for: the edges under it
+// and in its parts, or e itself.
+function leafIDs(e: ViewEdge): string[] {
+  if (e.parts) return e.parts.flatMap(leafIDs);
+  return e.under ? e.under.map((u) => u.id) : [e.id];
 }
 
 // layoutKey gives what decides a full layout: the nodes and edges of the view
