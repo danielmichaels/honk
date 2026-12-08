@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/a00eff36-ebc2-4ee6-a85a-a2f29b8b9e29
 ## Why
 
 - 🔔 **It honks when you block someone:** a review request, a re-review or an @mention.
-- 🐦 **It chirps when your own PR needs you:** a conflict, red CI, requested changes, or ready to merge.
+- 🐣 **It peeps like a gosling when your own PR needs you:** a conflict, red CI, requested changes, or ready to merge.
 - 🕸️ **It draws which PRs wait on which,** from `go.mod`, submodules, PR text and stacks.
 - 🤖 **Claude Code can ask it** what waits on you.
 - 🔒 **It talks only to GitHub,** with your `gh` login.
@@ -51,4 +51,4 @@ Run `task mcp`, then ask Claude Code *"check on my open PRs"*.
 
 ---
 
-<sub>The honk is a real Canada goose, from a public-domain US National Park Service [recording](https://commons.wikimedia.org/wiki/File:Branta_canadensis.ogg).</sub>
+<sub>The honk is a real Canada goose, from a public-domain US National Park Service [recording](https://commons.wikimedia.org/wiki/File:Branta_canadensis.ogg). The peep is a real gosling, from a CC0 Freesound [recording](https://freesound.org/people/ChunaawChika09/sounds/581153/) by ChunaawChika09.</sub>
