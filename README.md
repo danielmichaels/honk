@@ -14,6 +14,8 @@ https://github.com/user-attachments/assets/a00eff36-ebc2-4ee6-a85a-a2f29b8b9e29
 
 ## Why
 
+Geese can honk, but they can also hiss.
+
 - 🔔 **It honks when you block someone:** a review request, a re-review or an @mention.
 - 🐣 **It peeps like a gosling when your own PR needs you:** a conflict, red CI, requested changes, or ready to merge.
 - 🕸️ **It draws which PRs wait on which,** from `go.mod`, submodules, PR text and stacks.
