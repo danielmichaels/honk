@@ -226,6 +226,9 @@ func (t *tray) poll(ctx context.Context, c *Client) error {
 	if err != nil {
 		return err
 	}
+	t.mu.Lock()
+	snap.KeepMentions(t.snap, s.ExcludeOrgs)
+	t.mu.Unlock()
 	now := time.Now()
 	actions := Decide(snap, now, s.Options())
 

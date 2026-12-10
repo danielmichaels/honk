@@ -80,6 +80,7 @@ type Snapshot struct {
 	Reviewed       []PR // PRs you reviewed earlier that do not request you now
 	Mine           []PR // author:@me
 	Mentions       []Mention
+	MentionsFailed bool
 	RateRemaining  int
 }
 
@@ -342,7 +343,7 @@ func (c *Client) Fetch(ctx context.Context, excludeOrgs []string) (*Snapshot, er
 		if err != nil {
 			slog.Warn("fetch mentions", "err", err)
 		}
-		s.Mentions = mentions
+		s.Mentions, s.MentionsFailed = mentions, err != nil
 	})
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
@@ -508,6 +509,17 @@ func containsFold(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Snapshot) KeepMentions(prev *Snapshot, excludeOrgs []string) {
+	if !s.MentionsFailed || prev == nil {
+		return
+	}
+	for _, m := range prev.Mentions {
+		if owner, _, _ := strings.Cut(m.Repo, "/"); !containsFold(excludeOrgs, owner) {
+			s.Mentions = append(s.Mentions, m)
+		}
+	}
 }
 
 // Orgs returns the owners of every repo in the snapshot.
